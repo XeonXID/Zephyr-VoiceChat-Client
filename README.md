@@ -15,7 +15,21 @@ An open-source Android voice chat client built with **Kotlin** and **Jetpack Com
 
 ## Screenshots
 
-<!-- Add application screenshots here -->
+<table>
+  <tr>
+    <td align="center"><b>Home</b></td>
+    <td align="center"><b>Pair</b></td>
+    <td align="center"><b>Voice</b></td>
+    <td align="center"><b>Settings</b></td>
+  </tr>
+  <tr>
+    <td><img src="https://github.com/user-attachments/assets/ee008828-2cc0-47e7-a234-de9e77f3bc1c" width="180" /></td>
+    <td><img src="https://github.com/user-attachments/assets/cac2eda5-40f8-4034-96a4-0ea96ec262af" width="180" /></td>
+    <td><img src="https://github.com/user-attachments/assets/615b1c0f-ae08-4c59-9f44-6574de9760bd" width="180" /></td>
+    <td><img src="https://github.com/user-attachments/assets/261a98e9-f86c-40b6-a5de-1425d5f47b67" width="180" /></td>
+  </tr>
+</table>
+
 
 ## Requirements
 
