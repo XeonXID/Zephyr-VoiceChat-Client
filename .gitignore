@@ -1,0 +1,27 @@
+@'
+.gradle/
+.idea/
+build/
+**/build/
+.kotlin/
+local.properties
+.cxx/
+.externalNativeBuild/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.log
+*.jar
+*.war
+*.nar
+*.ear
+*.jks
+*.keystore
+keystore.properties
+.DS_Store
+Thumbs.db
+gradlew.zip
+'@ | Set-Content -Encoding ascii .gitignore

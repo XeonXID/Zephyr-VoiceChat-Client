@@ -1,0 +1,917 @@
+
+package id.zephyrnet.voicechat
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import id.zephyrnet.voicechat.audio.AudioDeviceOption
+
+private val BackgroundDark = Color(0xFF101318)
+private val SurfaceDark = Color(0xFF1B2028)
+private val SurfaceVariantDark = Color(0xFF252C36)
+private val PrimaryLime = Color(0xFFC7FF45)
+private val TextPrimary = Color(0xFFF1F3EA)
+private val TextSecondary = Color(0xFFAAB2BE)
+private val ErrorColor = Color(0xFFFF6B6B)
+
+class MainActivity : ComponentActivity() {
+
+    private var pendingPairCode: String? = null
+    private var pendingResume = false
+
+    private val permissionLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { result ->
+
+            val micGranted =
+                result[Manifest.permission.RECORD_AUDIO] == true ||
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+
+            val code = pendingPairCode
+            val resume = pendingResume
+
+            pendingPairCode = null
+            pendingResume = false
+
+            if (!micGranted) {
+                Toast.makeText(
+                    this,
+                    "Izin microphone diperlukan",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@registerForActivityResult
+            }
+
+            when {
+                code != null -> {
+                    VoiceForegroundService.start(this, code)
+                }
+
+                resume -> {
+                    VoiceForegroundService.resumeSavedSession(this)
+                }
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        setContent {
+            ZephyrTheme {
+                ZephyrApp(this)
+            }
+        }
+    }
+
+    private fun requestVoicePermissions(
+        code: String? = null,
+        resume: Boolean = false
+    ) {
+        val permissions = mutableListOf<String>()
+
+        if (
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions += Manifest.permission.RECORD_AUDIO
+        }
+
+        if (
+            Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions += Manifest.permission.POST_NOTIFICATIONS
+        }
+
+        if (
+            Build.VERSION.SDK_INT >= 31 &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.BLUETOOTH_CONNECT
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions += Manifest.permission.BLUETOOTH_CONNECT
+        }
+
+        if (permissions.isEmpty()) {
+            when {
+                code != null -> VoiceForegroundService.start(this, code)
+                resume -> VoiceForegroundService.resumeSavedSession(this)
+            }
+        } else {
+            pendingPairCode = code
+            pendingResume = resume
+            permissionLauncher.launch(permissions.toTypedArray())
+        }
+    }
+
+    fun connectVoice(code: String) {
+        if (code.trim().length < 6) {
+            Toast.makeText(
+                this,
+                "Masukkan kode pairing yang valid",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        requestVoicePermissions(code = code.trim())
+    }
+
+    fun resumeVoice() {
+        requestVoicePermissions(resume = true)
+    }
+
+    fun openOverlaySettings() {
+        if (
+            Build.VERSION.SDK_INT >= 23 &&
+            !Settings.canDrawOverlays(this)
+        ) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } else {
+            VoiceForegroundService.command(
+                this,
+                VoiceForegroundService.ACTION_SHOW_OVERLAY
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZephyrTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = PrimaryLime,
+            onPrimary = Color(0xFF17200E),
+            background = BackgroundDark,
+            onBackground = TextPrimary,
+            surface = SurfaceDark,
+            onSurface = TextPrimary,
+            surfaceVariant = SurfaceVariantDark,
+            onSurfaceVariant = TextSecondary,
+            error = ErrorColor
+        ),
+        content = content
+    )
+}
+
+@Composable
+private fun ZephyrApp(activity: MainActivity) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var pairCode by remember { mutableStateOf("") }
+
+    val state by VoiceForegroundService.state.collectAsState()
+
+    Scaffold(
+        containerColor = BackgroundDark,
+        bottomBar = {
+            NavigationBar(
+                containerColor = SurfaceDark,
+                contentColor = TextPrimary
+            ) {
+                val tabs = listOf("Home", "Pair", "Voice", "Settings")
+                val symbols = listOf("⌂", "⌗", "♫", "⚙")
+
+                tabs.forEachIndexed { index, label ->
+                    NavigationBarItem(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        icon = {
+                            Text(symbols[index], fontSize = 22.sp)
+                        },
+                        label = {
+                            Text(label, fontSize = 11.sp)
+                        },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = PrimaryLime,
+                            selectedTextColor = PrimaryLime,
+                            indicatorColor = SurfaceVariantDark,
+                            unselectedIconColor = TextSecondary,
+                            unselectedTextColor = TextSecondary
+                        )
+                    )
+                }
+            }
+        }
+    ) { padding ->
+
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            TopBar(state.connected)
+
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                when (selectedTab) {
+
+                    0 -> {
+                        HomePage(
+                            state = state,
+                            onPair = { selectedTab = 1 },
+                            onVoice = { selectedTab = 2 },
+                            onResume = { activity.resumeVoice() }
+                        )
+                    }
+
+                    1 -> {
+                        PairPage(
+                            code = pairCode,
+                            onCodeChange = { pairCode = it },
+                            onConnect = {
+                                activity.connectVoice(pairCode)
+                            }
+                        )
+                    }
+
+                    2 -> {
+                        VoicePage(
+                            state = state,
+
+                            onMute = {
+                                VoiceForegroundService.command(
+                                    activity,
+                                    VoiceForegroundService.ACTION_MUTE
+                                )
+                            },
+
+                            onDeafen = {
+                                VoiceForegroundService.command(
+                                    activity,
+                                    VoiceForegroundService.ACTION_DEAFEN
+                                )
+                            },
+
+                            onSelectInput = { id ->
+                                VoiceForegroundService.command(
+                                    activity,
+                                    VoiceForegroundService.ACTION_SELECT_INPUT,
+                                    id
+                                )
+                            },
+
+                            onSelectOutput = { id ->
+                                VoiceForegroundService.command(
+                                    activity,
+                                    VoiceForegroundService.ACTION_SELECT_OUTPUT,
+                                    id
+                                )
+                            },
+
+                            onTestSpeaker = {
+                                VoiceForegroundService.command(
+                                    activity,
+                                    VoiceForegroundService.ACTION_TEST_SPEAKER
+                                )
+                            },
+
+                            onOverlay = {
+                                if (state.connected) {
+                                    activity.openOverlaySettings()
+                                } else {
+                                    Toast.makeText(
+                                        activity,
+                                        "Hubungkan Minecraft terlebih dahulu",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+
+                            onDisconnect = {
+                                VoiceForegroundService.command(
+                                    activity,
+                                    VoiceForegroundService.ACTION_DISCONNECT
+                                )
+                            },
+
+                            onLeaveSession = {
+                                VoiceForegroundService.command(
+                                    activity,
+                                    VoiceForegroundService.ACTION_LEAVE_SESSION
+                                )
+                            }
+                        )
+                    }
+
+                    else -> {
+                        SettingsPage(activity)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopBar(connected: Boolean) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 18.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Image(
+            painter = painterResource(R.drawable.logo),
+            contentDescription = "Zephyr VoiceChat Logo",
+            modifier = Modifier.size(48.dp),
+            contentScale = ContentScale.Fit
+        )
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Zephyr Voice",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                "MINECRAFT COMPANION",
+                fontSize = 10.sp,
+                color = TextSecondary,
+                letterSpacing = 1.2.sp
+            )
+        }
+
+        Surface(
+            color = if (connected) {
+                Color(0xFF24351C)
+            } else {
+                SurfaceVariantDark
+            },
+            shape = RoundedCornerShape(50)
+        ) {
+            Row(
+                Modifier.padding(
+                    horizontal = 11.dp,
+                    vertical = 7.dp
+                ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "●",
+                    color = if (connected) PrimaryLime else TextSecondary,
+                    fontSize = 9.sp
+                )
+
+                Spacer(Modifier.width(6.dp))
+
+                Text(
+                    if (connected) "LIVE" else "OFFLINE",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (connected) PrimaryLime else TextSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomePage(
+    state: VoiceUiState,
+    onPair: () -> Unit,
+    onVoice: () -> Unit,
+    onResume: () -> Unit
+) {
+    Spacer(Modifier.height(8.dp))
+
+    Text(
+        "Your voice,\nyour world.",
+        fontSize = 34.sp,
+        lineHeight = 39.sp,
+        fontWeight = FontWeight.Bold
+    )
+
+    Text(
+        "Stay connected to your Minecraft world.",
+        color = TextSecondary,
+        fontSize = 14.sp
+    )
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                "CONNECTION",
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (state.connected) "Connected" else "Not connected",
+                    Modifier.weight(1f),
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Text(
+                    if (state.connected) "●" else "○",
+                    color = if (state.connected) PrimaryLime else TextSecondary,
+                    fontSize = 22.sp
+                )
+            }
+
+            Text(
+                state.status,
+                color = TextSecondary,
+                fontSize = 13.sp
+            )
+
+            HorizontalDivider(color = SurfaceVariantDark)
+
+            Text(
+                state.player,
+                color = TextPrimary,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+
+    PrimaryButton(
+        text = if (state.connected) {
+            "OPEN VOICE CONTROLS"
+        } else {
+            "PAIR MINECRAFT"
+        },
+        onClick = if (state.connected) onVoice else onPair
+    )
+
+    if (!state.connected) {
+        OutlinedButton(
+            onClick = onResume,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Text("RESUME SAVED SESSION")
+        }
+    }
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(18.dp)) {
+            Text(
+                "AUDIO ENGINE",
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            Text(
+                if (state.audioActive) {
+                    "Audio is running"
+                } else {
+                    "Waiting for connection"
+                },
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+            )
+
+            Text(
+                "48 kHz · Mono · PCM 16-bit",
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun PairPage(
+    code: String,
+    onCodeChange: (String) -> Unit,
+    onConnect: () -> Unit
+) {
+    PageHeading(
+        "Pair Minecraft",
+        "Enter the one-time pairing code from your Minecraft server."
+    )
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text(
+                "PAIRING CODE",
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+
+            OutlinedTextField(
+                value = code,
+                onValueChange = {
+                    onCodeChange(
+                        it.uppercase()
+                            .filter { c -> c.isLetterOrDigit() }
+                            .take(10)
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("ABC123") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp)
+            )
+
+            PrimaryButton(
+                text = "CONNECT TO GATEWAY",
+                onClick = onConnect
+            )
+
+            Text(
+                "Gateway: ${VoiceGatewayClient.GATEWAY_URL}",
+                color = TextSecondary,
+                fontSize = 10.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun VoicePage(
+    state: VoiceUiState,
+    onMute: () -> Unit,
+    onDeafen: () -> Unit,
+    onSelectInput: (Int) -> Unit,
+    onSelectOutput: (Int) -> Unit,
+    onTestSpeaker: () -> Unit,
+    onOverlay: () -> Unit,
+    onDisconnect: () -> Unit,
+    onLeaveSession: () -> Unit
+) {
+    PageHeading(
+        "Voice controls",
+        "Manage your microphone and audio output."
+    )
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text("PLAYER", color = TextSecondary, fontSize = 11.sp)
+
+            Text(
+                state.player,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                state.status,
+                color = TextSecondary,
+                fontSize = 13.sp
+            )
+
+            HorizontalDivider(color = SurfaceVariantDark)
+
+            SettingRow(
+                "Microphone",
+                if (state.muted) "Muted" else "Active",
+                if (state.muted) "MIC OFF" else "MIC ON",
+                onMute
+            )
+
+            SettingRow(
+                "Speaker",
+                if (state.deafened) "Disabled" else "Active",
+                if (state.deafened) "AUDIO OFF" else "AUDIO ON",
+                onDeafen
+            )
+        }
+    }
+
+    DeviceSelector(
+        title = "MICROPHONE INPUT",
+        devices = state.inputDevices,
+        selectedId = state.selectedInputId,
+        enabled = state.connected && state.audioActive,
+        emptyLabel = "No microphone detected",
+        onSelected = onSelectInput
+    )
+
+    DeviceSelector(
+        title = "SPEAKER OUTPUT",
+        devices = state.outputDevices,
+        selectedId = state.selectedOutputId,
+        enabled = state.connected && state.audioActive,
+        emptyLabel = "No speaker detected",
+        onSelected = onSelectOutput
+    )
+
+    PrimaryButton(
+        text = "TEST SPEAKER",
+        onClick = onTestSpeaker,
+        enabled = state.connected && state.audioActive
+    )
+
+    PrimaryButton(
+        text = "SHOW FLOATING CONTROLS",
+        onClick = onOverlay,
+        enabled = state.connected
+    )
+
+    OutlinedButton(
+        onClick = onDisconnect,
+        enabled = state.connected,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = ErrorColor
+        )
+    ) {
+        Text(
+            "DISCONNECT · KEEP SESSION",
+            fontWeight = FontWeight.Bold
+        )
+    }
+
+    OutlinedButton(
+        onClick = onLeaveSession,
+        enabled = state.connected,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = ErrorColor
+        )
+    ) {
+        Text(
+            "LEAVE SESSION",
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun DeviceSelector(
+    title: String,
+    devices: List<AudioDeviceOption>,
+    selectedId: Int?,
+    enabled: Boolean,
+    emptyLabel: String,
+    onSelected: (Int) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    val selected = devices.firstOrNull {
+        it.id == selectedId
+    } ?: devices.firstOrNull()
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                title,
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            Box {
+                OutlinedButton(
+                    onClick = { expanded = true },
+                    enabled = enabled && devices.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        selected?.label ?: emptyLabel,
+                        modifier = Modifier.weight(1f),
+                        color = TextPrimary
+                    )
+
+                    Text("▾", color = PrimaryLime)
+                }
+
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false }
+                ) {
+                    devices.forEach { device ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(device.label)
+                            },
+                            onClick = {
+                                expanded = false
+                                onSelected(device.id)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingRow(
+    title: String,
+    subtitle: String,
+    button: String,
+    onClick: () -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Bold)
+
+            Text(
+                subtitle,
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+        }
+
+        FilledTonalButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text(button, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun SettingsPage(activity: MainActivity) {
+    PageHeading(
+        "Settings",
+        "Configure your Zephyr companion."
+    )
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                "FLOATING WINDOW",
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                "Allow Zephyr to display floating controls over Minecraft.",
+                color = TextSecondary,
+                fontSize = 13.sp
+            )
+
+            PrimaryButton(
+                text = "OVERLAY PERMISSION",
+                onClick = {
+                    activity.openOverlaySettings()
+                }
+            )
+        }
+    }
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(18.dp)) {
+            Text("ABOUT", fontWeight = FontWeight.Bold)
+
+            Spacer(Modifier.height(8.dp))
+
+            Text(
+                "Zephyr VoiceChat Client",
+                color = TextSecondary
+            )
+
+            Text(
+                "Android native · Material Design 3",
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun PageHeading(
+    title: String,
+    subtitle: String
+) {
+    Spacer(Modifier.height(10.dp))
+
+    Text(
+        title,
+        fontSize = 28.sp,
+        fontWeight = FontWeight.Bold
+    )
+
+    Text(
+        subtitle,
+        color = TextSecondary,
+        fontSize = 14.sp
+    )
+}
+
+@Composable
+private fun PrimaryButton(
+    text: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = PrimaryLime,
+            contentColor = Color(0xFF17200E),
+            disabledContainerColor = SurfaceVariantDark,
+            disabledContentColor = TextSecondary
+        )
+    ) {
+        Text(
+            text,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.5.sp
+        )
+    }
+}
