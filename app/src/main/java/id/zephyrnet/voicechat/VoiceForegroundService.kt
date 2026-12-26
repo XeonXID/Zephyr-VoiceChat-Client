@@ -18,8 +18,9 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import id.zephyrnet.voicechat.audio.PcmAudioEngine
 import id.zephyrnet.voicechat.audio.AudioDeviceOption
+import id.zephyrnet.voicechat.audio.AudioSettingsStore
+import id.zephyrnet.voicechat.audio.PcmAudioEngine
 import id.zephyrnet.voicechat.overlay.VoiceOverlayManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,6 +62,8 @@ class VoiceForegroundService : Service() {
             "id.zephyrnet.voicechat.SELECT_OUTPUT"
         const val ACTION_TEST_SPEAKER =
             "id.zephyrnet.voicechat.TEST_SPEAKER"
+        const val ACTION_RELOAD_AUDIO_SETTINGS =
+            "id.zephyrnet.voicechat.RELOAD_AUDIO_SETTINGS"
 
         private const val CHANNEL_ID = "zephyr_voice"
         private const val NOTIFICATION_ID = 1001
@@ -179,6 +182,20 @@ class VoiceForegroundService : Service() {
 
             ACTION_TEST_SPEAKER -> {
                 audio?.testSpeaker() ?: updateStatus("Audio belum aktif")
+            }
+
+            ACTION_RELOAD_AUDIO_SETTINGS -> {
+                val newSettings = AudioSettingsStore.load(this)
+                audio?.applySettings(newSettings)
+                updateStatus("Audio settings applied")
+                Log.i(
+                    "ZephyrService",
+                    "Audio settings reloaded: gain=${newSettings.micGain} " +
+                        "ng=${newSettings.noiseGateEnabled} " +
+                        "thr=${newSettings.noiseGateThreshold} " +
+                        "aec=${newSettings.aecMode} " +
+                        "agc=${newSettings.agcEnabled}"
+                )
             }
 
             null -> {
@@ -355,6 +372,8 @@ class VoiceForegroundService : Service() {
         val audioManager =
             getSystemService(AUDIO_SERVICE) as AudioManager
 
+        val audioSettings = AudioSettingsStore.load(this)
+
         val engine = PcmAudioEngine(
             audioManager = audioManager,
             onCapturedFrame = { frame ->
@@ -367,7 +386,8 @@ class VoiceForegroundService : Service() {
                 if (!shuttingDown) {
                     overlay?.updateMicLevel(level)
                 }
-            }
+            },
+            initialSettings = audioSettings
         )
 
         audio = engine

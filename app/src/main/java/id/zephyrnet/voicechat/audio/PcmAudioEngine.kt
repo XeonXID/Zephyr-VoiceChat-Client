@@ -13,7 +13,6 @@ import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
@@ -73,23 +72,67 @@ class PcmAudioEngine(
     @Volatile private var lastPlaybackMs = 0L
     @Volatile private var nextPlayTimeSec = 0.0
     @Volatile private var originalAudioMode: Int = AudioManager.MODE_NORMAL
-
     private val micGain = AtomicReference(1.0f)
     private val noiseGateEnabled = AtomicBoolean(true)
     private val noiseGateThreshold = AtomicReference(0.015f)
     private val halfDuplexTailMs = AtomicLong(150L)
+    private val agcEnabled = AtomicBoolean(false)
     @Volatile private var ngGain = 1.0f
+    @Volatile private var currentSettings: AudioSettings = initialSettings
 
     init {
         applySettings(initialSettings)
     }
 
+    /**
+     * Apply live settings. Bisa dipanggil kapan saja saat running.
+     *
+     * Perubahan yang berlaku LIVE (tidak perlu reconnect):
+     *  - micGain, noiseGateEnabled, noiseGateThreshold
+     *  - halfDuplexTailMs, softwareAecDelayMs
+     *  - agcEnabled (live enable/disable hardware AGC)
+     *
+     * Perubahan yang butuh RECONNECT (restart service):
+     *  - aecMode (butuh re-init audio session)
+     */
     fun applySettings(s: AudioSettings) {
+        currentSettings = s
+
         micGain.set(s.micGain.coerceIn(0.1f, 3.0f))
         noiseGateEnabled.set(s.noiseGateEnabled)
         noiseGateThreshold.set(s.noiseGateThreshold.coerceIn(0.001f, 0.2f))
         halfDuplexTailMs.set(s.halfDuplexTailMs.toLong().coerceIn(20L, 500L))
+        agcEnabled.set(s.agcEnabled)
         softwareAec?.delaySamples = s.softwareAecDelayMs * SAMPLE_RATE / 1000
+
+        try {
+            val agc = autoGainControl
+            if (s.agcEnabled) {
+                if (agc == null && recorder != null && recorder!!.audioSessionId > 0) {
+                    if (AutomaticGainControl.isAvailable()) {
+                        autoGainControl = AutomaticGainControl.create(
+                            recorder!!.audioSessionId
+                        )
+                        autoGainControl?.enabled = true
+                        hardwareAgcActive = autoGainControl?.enabled == true
+                    }
+                } else if (agc != null) {
+                    agc.enabled = true
+                    hardwareAgcActive = agc.enabled
+                }
+            } else {
+                agc?.enabled = false
+                hardwareAgcActive = false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Live AGC toggle failed", t)
+        }
+
+        Log.i(
+            TAG,
+            "applySettings: micGain=${s.micGain} ng=${s.noiseGateEnabled} " +
+                "thr=${s.noiseGateThreshold} aecMode=${s.aecMode} agc=${s.agcEnabled}"
+        )
     }
 
     fun getInputDevices(): List<AudioDeviceOption> = try {
@@ -207,7 +250,47 @@ class PcmAudioEngine(
                 onStatus("Microphone initialization failed"); return false
             }
 
-            enableHardwareEffects(input.audioSessionId)
+            val settings = currentSettings
+            val aecMode = settings.aecMode
+            val hardwareAllowed = when (aecMode) {
+                AecMode.AUTO, AecMode.HARDWARE -> true
+                AecMode.SOFTWARE, AecMode.HALF_DUPLEX, AecMode.OFF -> false
+            }
+
+            enableHardwareEffects(
+                sessionId = input.audioSessionId,
+                enableAec = hardwareAllowed,
+                enableAgc = settings.agcEnabled
+            )
+
+            when (aecMode) {
+                AecMode.AUTO -> {
+                    if (!hardwareAecActive) {
+                        enableSoftwareAec(settings.softwareAecDelayMs)
+                    }
+                }
+                AecMode.HARDWARE -> {
+                    if (!hardwareAecActive) {
+                        Log.w(TAG, "HARDWARE AEC requested but not available — fallback SW")
+                        onStatus("Hardware AEC unavailable — fallback to software")
+                        enableSoftwareAec(settings.softwareAecDelayMs)
+                    }
+                }
+                AecMode.SOFTWARE -> {
+                    disableHardwareAec()
+                    enableSoftwareAec(settings.softwareAecDelayMs)
+                }
+                AecMode.HALF_DUPLEX -> {
+                    disableHardwareAec()
+                    halfDuplexActive = true
+                    Log.i(TAG, "Half-duplex mode active (tail=${settings.halfDuplexTailMs}ms)")
+                }
+                AecMode.OFF -> {
+                    disableHardwareAec()
+                    Log.i(TAG, "AEC mode OFF — no echo cancellation")
+                }
+            }
+
             output = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -262,6 +345,7 @@ class PcmAudioEngine(
                 append(if (hardwareNsActive) "HW" else "Gate")
                 append(" · AGC=")
                 append(if (hardwareAgcActive) "HW" else "Off")
+                append(" · gain=${"%.2f".format(micGain.get())}×")
             }
             onStatus("Audio engine: $modes")
             true
@@ -278,21 +362,29 @@ class PcmAudioEngine(
         }
     }
 
-    private fun enableHardwareEffects(sessionId: Int) {
-        val settings = AudioSettingsStore.load(null as? android.content.Context ?: return)
-        try {
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(sessionId)
-                echoCanceler?.enabled = true
-                hardwareAecActive = echoCanceler?.enabled == true
-                Log.i(TAG, "HW AEC: available=true enabled=$hardwareAecActive")
-            } else {
+    private fun enableHardwareEffects(
+        sessionId: Int,
+        enableAec: Boolean,
+        enableAgc: Boolean
+    ) {
+        if (enableAec) {
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    echoCanceler = AcousticEchoCanceler.create(sessionId)
+                    echoCanceler?.enabled = true
+                    hardwareAecActive = echoCanceler?.enabled == true
+                    Log.i(TAG, "HW AEC: available=true enabled=$hardwareAecActive")
+                } else {
+                    hardwareAecActive = false
+                    Log.w(TAG, "HW AEC: not available")
+                }
+            } catch (t: Throwable) {
                 hardwareAecActive = false
-                Log.w(TAG, "HW AEC: not available")
+                Log.e(TAG, "HW AEC create failed", t)
             }
-        } catch (t: Throwable) {
+        } else {
             hardwareAecActive = false
-            Log.e(TAG, "HW AEC create failed", t)
+            Log.i(TAG, "HW AEC: skipped (mode disallows)")
         }
 
         try {
@@ -310,21 +402,42 @@ class PcmAudioEngine(
             Log.e(TAG, "HW NS create failed", t)
         }
 
-        hardwareAgcActive = false
-        Log.i(TAG, "HW AGC: off (user toggle)")
+        if (enableAgc) {
+            try {
+                if (AutomaticGainControl.isAvailable()) {
+                    autoGainControl = AutomaticGainControl.create(sessionId)
+                    autoGainControl?.enabled = true
+                    hardwareAgcActive = autoGainControl?.enabled == true
+                    Log.i(TAG, "HW AGC: enabled=$hardwareAgcActive")
+                } else {
+                    hardwareAgcActive = false
+                    Log.w(TAG, "HW AGC: not available")
+                }
+            } catch (t: Throwable) {
+                hardwareAgcActive = false
+                Log.e(TAG, "HW AGC create failed", t)
+            }
+        } else {
+            hardwareAgcActive = false
+            Log.i(TAG, "HW AGC: off (setting)")
+        }
     }
 
-    private fun disableHardwareEffects() {
+    private fun disableHardwareAec() {
         try { echoCanceler?.enabled = false } catch (_: Throwable) {}
         try { echoCanceler?.release() } catch (_: Throwable) {}
         echoCanceler = null
+        hardwareAecActive = false
+    }
+
+    private fun disableHardwareEffects() {
+        disableHardwareAec()
         try { noiseSuppressor?.enabled = false } catch (_: Throwable) {}
         try { noiseSuppressor?.release() } catch (_: Throwable) {}
         noiseSuppressor = null
         try { autoGainControl?.enabled = false } catch (_: Throwable) {}
         try { autoGainControl?.release() } catch (_: Throwable) {}
         autoGainControl = null
-        hardwareAecActive = false
         hardwareNsActive = false
         hardwareAgcActive = false
     }
@@ -342,7 +455,6 @@ class PcmAudioEngine(
     private fun startCaptureLoop(input: AudioRecord) {
         captureThread = Thread({
             val frame = ByteArray(FRAME_BYTES)
-            val settings = AudioSettings()
 
             try {
                 while (running.get()) {
@@ -564,6 +676,7 @@ class PcmAudioEngine(
         captureThread = null; playbackThread = null
         disableHardwareEffects()
         softwareAec = null; softwareAecActive = false
+        halfDuplexActive = false
         try { audioManager.mode = originalAudioMode } catch (_: Throwable) {}
         playbackQueue.clear()
         nextPlayTimeSec = 0.0; lastPlaybackMs = 0L; ngGain = 1.0f

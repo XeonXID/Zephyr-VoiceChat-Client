@@ -26,13 +26,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import id.zephyrnet.voicechat.audio.AecMode
 import id.zephyrnet.voicechat.audio.AudioDeviceOption
+import id.zephyrnet.voicechat.audio.AudioSettings
+import id.zephyrnet.voicechat.audio.AudioSettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -96,7 +100,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
-
         super.onCreate(savedInstanceState)
 
         setContent {
@@ -208,6 +211,13 @@ class MainActivity : ComponentActivity() {
                 VoiceForegroundService.ACTION_SHOW_OVERLAY
             )
         }
+    }
+
+    fun reloadAudioSettings() {
+        VoiceForegroundService.command(
+            this,
+            VoiceForegroundService.ACTION_RELOAD_AUDIO_SETTINGS
+        )
     }
 
     fun checkForUpdate(silent: Boolean) {
@@ -341,9 +351,7 @@ private fun ZephyrSplash() {
                 contentDescription = null,
                 modifier = Modifier.size(128.dp)
             )
-
             Spacer(Modifier.height(24.dp))
-
             Text(
                 "ZEPHYR VOICE",
                 color = PrimaryLime,
@@ -351,9 +359,7 @@ private fun ZephyrSplash() {
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 4.sp
             )
-
             Spacer(Modifier.height(4.dp))
-
             Text(
                 "MINECRAFT COMPANION",
                 color = TextSecondary,
@@ -361,7 +367,6 @@ private fun ZephyrSplash() {
                 letterSpacing = 2.sp
             )
         }
-
         CircularProgressIndicator(
             color = PrimaryLime,
             strokeWidth = 2.dp,
@@ -1047,6 +1052,8 @@ private fun SettingsPage(
         "Configure your Zephyr companion."
     )
 
+    MicrophoneSettingsCard(activity)
+
     Surface(
         color = SurfaceDark,
         shape = RoundedCornerShape(22.dp),
@@ -1113,6 +1120,228 @@ private fun SettingsPage(
                 color = TextSecondary,
                 fontSize = 12.sp
             )
+        }
+    }
+}
+
+@Composable
+private fun MicrophoneSettingsCard(activity: MainActivity) {
+    val context = LocalContext.current
+    var settings by remember {
+        mutableStateOf(AudioSettingsStore.load(context))
+    }
+
+    fun update(s: AudioSettings) {
+        settings = s
+        AudioSettingsStore.save(context, s)
+        activity.reloadAudioSettings()
+    }
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text("MICROPHONE", fontWeight = FontWeight.Bold)
+            Text(
+                "Adjust sensitivity, noise filter, and echo cancellation. " +
+                    "AEC mode change requires reconnect to apply.",
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+
+            Text(
+                "Mic gain: ${"%.2f".format(settings.micGain)}×",
+                color = TextPrimary,
+                fontSize = 13.sp
+            )
+            Slider(
+                value = settings.micGain,
+                onValueChange = { update(settings.copy(micGain = it)) },
+                valueRange = 0.5f..2.0f,
+                steps = 14,
+                colors = SliderDefaults.colors(
+                    thumbColor = PrimaryLime,
+                    activeTrackColor = PrimaryLime,
+                    inactiveTrackColor = SurfaceVariantDark
+                )
+            )
+            Text(
+                "Lower = quieter mic. Higher = louder mic (may pick up more noise).",
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+
+            HorizontalDivider(color = SurfaceVariantDark)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Noise gate", fontWeight = FontWeight.Bold)
+                    Text(
+                        if (settings.noiseGateEnabled) "Filter background noise"
+                        else "Disabled (raw microphone)",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Switch(
+                    checked = settings.noiseGateEnabled,
+                    onCheckedChange = {
+                        update(settings.copy(noiseGateEnabled = it))
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PrimaryLime,
+                        checkedTrackColor = SurfaceVariantDark
+                    )
+                )
+            }
+
+            if (settings.noiseGateEnabled) {
+                Text(
+                    "Threshold: ${"%.3f".format(settings.noiseGateThreshold)}",
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+                Slider(
+                    value = settings.noiseGateThreshold,
+                    onValueChange = {
+                        update(settings.copy(noiseGateThreshold = it))
+                    },
+                    valueRange = 0.005f..0.10f,
+                    steps = 18,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PrimaryLime,
+                        activeTrackColor = PrimaryLime,
+                        inactiveTrackColor = SurfaceVariantDark
+                    )
+                )
+                Text(
+                    "Lower = more sensitive (picks up quiet voice + noise). " +
+                        "Higher = filters more noise but may cut soft voice.",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+
+            HorizontalDivider(color = SurfaceVariantDark)
+            Text(
+                "AEC mode (requires reconnect)",
+                color = TextPrimary,
+                fontSize = 13.sp
+            )
+
+            var expanded by remember { mutableStateOf(false) }
+            val aecLabels = mapOf(
+                AecMode.AUTO to "Auto (HW → SW → Half-duplex)",
+                AecMode.HARDWARE to "Hardware only",
+                AecMode.SOFTWARE to "Software (NLMS)",
+                AecMode.HALF_DUPLEX to "Half-duplex (mute during play)",
+                AecMode.OFF to "Off (for headset users)"
+            )
+            Box {
+                OutlinedButton(
+                    onClick = { expanded = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        aecLabels[settings.aecMode] ?: settings.aecMode.name,
+                        modifier = Modifier.weight(1f),
+                        color = TextPrimary
+                    )
+                    Text("▾", color = PrimaryLime)
+                }
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false }
+                ) {
+                    AecMode.values().forEach { mode ->
+                        DropdownMenuItem(
+                            text = { Text(aecLabels[mode] ?: mode.name) },
+                            onClick = {
+                                expanded = false
+                                update(settings.copy(aecMode = mode))
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (settings.aecMode == AecMode.SOFTWARE ||
+                settings.aecMode == AecMode.AUTO
+            ) {
+                Text(
+                    "Software AEC delay: ${settings.softwareAecDelayMs} ms",
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+                Slider(
+                    value = settings.softwareAecDelayMs.toFloat(),
+                    onValueChange = {
+                        update(settings.copy(softwareAecDelayMs = it.toInt()))
+                    },
+                    valueRange = 50f..300f,
+                    steps = 24,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PrimaryLime,
+                        activeTrackColor = PrimaryLime,
+                        inactiveTrackColor = SurfaceVariantDark
+                    )
+                )
+                Text(
+                    "How long between speaker output and mic pickup. " +
+                        "If echo still bleeds, increase this by 20–50 ms at a time.",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+
+            if (settings.aecMode == AecMode.HALF_DUPLEX) {
+                Text(
+                    "Half-duplex tail: ${settings.halfDuplexTailMs} ms",
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+                Slider(
+                    value = settings.halfDuplexTailMs.toFloat(),
+                    onValueChange = {
+                        update(settings.copy(halfDuplexTailMs = it.toInt()))
+                    },
+                    valueRange = 50f..300f,
+                    steps = 24,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PrimaryLime,
+                        activeTrackColor = PrimaryLime,
+                        inactiveTrackColor = SurfaceVariantDark
+                    )
+                )
+            }
+
+            HorizontalDivider(color = SurfaceVariantDark)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Auto gain (AGC)", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Boost quiet voice. Often makes mic too sensitive — " +
+                            "enable only if mic volume is too low.",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = settings.agcEnabled,
+                    onCheckedChange = {
+                        update(settings.copy(agcEnabled = it))
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PrimaryLime,
+                        checkedTrackColor = SurfaceVariantDark
+                    )
+                )
+            }
         }
     }
 }
