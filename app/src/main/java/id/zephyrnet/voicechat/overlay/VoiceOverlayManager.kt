@@ -1,5 +1,8 @@
 package id.zephyrnet.voicechat.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -18,6 +21,8 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -45,6 +50,7 @@ class VoiceOverlayManager(
     private val onTestSpeaker: () -> Unit
 ) {
     private enum class Mode { BUBBLE, QUICK, PANEL }
+
     companion object {
         private const val PREFS = "zephyr_overlay_v2"
         private const val QUICK_TIMEOUT = 4_500L
@@ -60,18 +66,26 @@ class VoiceOverlayManager(
 
     private val wm =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
     private val prefs =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private val handler = Handler(Looper.getMainLooper())
+
+    private val handler = Handler(Looper.getMainLooper())  
     private var root: View? = null
     private var params: WindowManager.LayoutParams? = null
     private var mode = Mode.BUBBLE
     private var state = VoiceUiState()
     private var micLevel = 0f
+    private var animating = false
     private val bubbleSize get() = dp(60)
     private val quickHeight get() = dp(60)
+    private val quickWidth get() = dp(200)
+    private val quickBtnSize get() = dp(40)
     private var bubbleView: BubbleView? = null
     private var quickPill: LinearLayout? = null
+    private var quickButtonsContainer: LinearLayout? = null
+    private var quickMicIcon: ImageView? = null
+    private var quickAudioIcon: ImageView? = null
     private var panelBody: LinearLayout? = null
     private var statusView: TextView? = null
     private var playerView: TextView? = null
@@ -86,11 +100,11 @@ class VoiceOverlayManager(
     private var disconnectBtn: Button? = null
     private var leaveBtn: Button? = null
     private var testSpeakerBtn: Button? = null
-    private var quickMic: TextView? = null
-    private var quickAudio: TextView? = null
 
     private val quickCollapse = Runnable {
-        if (mode == Mode.QUICK) setMode(Mode.BUBBLE)
+        if (mode == Mode.QUICK && !animating) {
+            collapseToBubbleAnimated()
+        }
     }
 
     fun hasPermission(): Boolean =
@@ -106,23 +120,30 @@ class VoiceOverlayManager(
 
     fun updateState(newState: VoiceUiState) {
         state = newState
+
         bubbleView?.setLevel(
             micLevel,
             newState.connected && !newState.muted
         )
 
-        quickMic?.let {
-            it.text = "MIC"
-            it.setTextColor(if (newState.muted) MUTED else LIME)
-            it.background = rounded(
-                if (newState.muted) CARD_HI else CARD, dp(14)
+        quickMicIcon?.let { icon ->
+            icon.setImageResource(
+                if (newState.muted) R.drawable.ic_mic_off
+                else R.drawable.ic_mic_on
+            )
+            icon.setColorFilter(if (newState.muted) MUTED else LIME)
+            icon.background = rounded(
+                if (newState.muted) CARD_HI else CARD, dp(12)
             )
         }
-        quickAudio?.let {
-            it.text = "AUD"
-            it.setTextColor(if (newState.deafened) MUTED else LIME)
-            it.background = rounded(
-                if (newState.deafened) CARD_HI else CARD, dp(14)
+        quickAudioIcon?.let { icon ->
+            icon.setImageResource(
+                if (newState.deafened) R.drawable.ic_volume_off
+                else R.drawable.ic_volume_on
+            )
+            icon.setColorFilter(if (newState.deafened) MUTED else LIME)
+            icon.background = rounded(
+                if (newState.deafened) CARD_HI else CARD, dp(12)
             )
         }
 
@@ -187,47 +208,20 @@ class VoiceOverlayManager(
 
     fun hide() {
         save()
+        handler.removeCallbacks(quickCollapse)
+        animating = false
         removeView()
         params = null
-        handler.removeCallbacks(quickCollapse)
+        mode = Mode.BUBBLE
     }
 
     fun showPanel() {
         setMode(Mode.PANEL)
     }
 
-    private fun buildAndAdd() {
-        removeView()
-
-        val (view, w, h) = when (mode) {
-            Mode.BUBBLE -> Triple(createBubble(), bubbleSize, bubbleSize)
-            Mode.QUICK -> {
-                val v = createQuickPill()
-                Triple(v, dp(196), quickHeight)
-            }
-            Mode.PANEL -> {
-                val v = createPanel()
-                val widthSpec = View.MeasureSpec.makeMeasureSpec(
-                    dp(304),
-                    View.MeasureSpec.EXACTLY
-                )
-                val heightSpec = View.MeasureSpec.makeMeasureSpec(
-                    0,
-                    View.MeasureSpec.UNSPECIFIED
-                )
-                v.measure(widthSpec, heightSpec)
-                val natural = v.measuredHeight
-                val capped = natural.coerceIn(
-                    dp(140),
-                    screenHeight() - dp(90)
-                )
-                Triple(v, dp(304), capped)
-            }
-        }
-
-        val p = WindowManager.LayoutParams(
-            w,
-            h,
+    private fun createWindowParams(w: Int, h: Int): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            w, h,
             if (Build.VERSION.SDK_INT >= 26) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             } else {
@@ -243,7 +237,46 @@ class VoiceOverlayManager(
             softInputMode =
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
+    }
 
+    private fun buildAndAdd() {
+        removeView()
+
+        val view: View
+        val w: Int
+        val h: Int
+
+        when (mode) {
+            Mode.BUBBLE -> {
+                view = createBubble()
+                w = bubbleSize
+                h = bubbleSize
+            }
+            Mode.QUICK -> {
+                view = createQuickPill()
+                w = quickWidth
+                h = quickHeight
+            }
+            Mode.PANEL -> {
+                val v = createPanel()
+                val widthSpec = View.MeasureSpec.makeMeasureSpec(
+                    dp(304), View.MeasureSpec.EXACTLY
+                )
+                val heightSpec = View.MeasureSpec.makeMeasureSpec(
+                    0, View.MeasureSpec.UNSPECIFIED
+                )
+                v.measure(widthSpec, heightSpec)
+                val natural = v.measuredHeight
+                val capped = natural.coerceIn(
+                    dp(140), screenHeight() - dp(90)
+                )
+                view = v
+                w = dp(304)
+                h = capped
+            }
+        }
+
+        val p = createWindowParams(w, h)
         params = p
 
         try {
@@ -360,6 +393,7 @@ class VoiceOverlayManager(
                 cy + bodyH * 0.60f
             )
             canvas.drawArc(arcRect, 0f, 180f, false, iconStroke)
+
             canvas.drawLine(
                 cx, arcRect.bottom - dpF(1f),
                 cx, arcRect.bottom + dpF(4f), iconStroke
@@ -380,59 +414,96 @@ class VoiceOverlayManager(
             setPadding(dp(6), dp(6), dp(6), dp(6))
             background = rounded(BG, dp(30))
             elevation = dp(12).toFloat()
-            setOnTouchListener(DragTouchListener {})
+            clipChildren = true
+            clipToPadding = true
         }
         quickPill = pill
+        val indicator = BubbleView(context).apply {
+            setLevel(micLevel, state.connected && !state.muted)
+        }
+        bubbleView = indicator
+        pill.addView(
+            indicator,
+            LinearLayout.LayoutParams(bubbleSize, bubbleSize)
+        )
 
-        quickMic = quickButton("MIC") {
+        val btnContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            alpha = 0f
+        }
+        quickButtonsContainer = btnContainer
+
+        val micBtn = quickIconButton(
+            R.drawable.ic_mic_on,
+            if (state.muted) MUTED else LIME
+        ) {
             onMute()
             resetQuickTimer()
-            updateState(state)
         }
-        quickAudio = quickButton("AUD") {
+        quickMicIcon = micBtn
+        btnContainer.addView(
+            micBtn,
+            LinearLayout.LayoutParams(quickBtnSize, quickBtnSize).apply {
+                marginStart = dp(2)
+            }
+        )
+
+        val audioBtn = quickIconButton(
+            R.drawable.ic_volume_on,
+            if (state.deafened) MUTED else LIME
+        ) {
             onDeafen()
             resetQuickTimer()
-            updateState(state)
         }
-        val endBtn = quickButton("END", danger = true) {
+        quickAudioIcon = audioBtn
+        btnContainer.addView(
+            audioBtn,
+            LinearLayout.LayoutParams(quickBtnSize, quickBtnSize).apply {
+                marginStart = dp(2)
+            }
+        )
+
+        val disconnectBtn = quickIconButton(
+            R.drawable.ic_close,
+            DANGER
+        ) {
             onDisconnect()
         }
-
-        pill.addView(
-            quickMic,
-            LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-                marginEnd = dp(4)
+        btnContainer.addView(
+            disconnectBtn,
+            LinearLayout.LayoutParams(quickBtnSize, quickBtnSize).apply {
+                marginStart = dp(2)
             }
         )
+
         pill.addView(
-            quickAudio,
-            LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-                marginEnd = dp(4)
-            }
-        )
-        pill.addView(
-            endBtn,
-            LinearLayout.LayoutParams(0, dp(48), 1f)
+            btnContainer,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         )
 
-        pill.setOnClickListener {
-            setMode(Mode.BUBBLE)
-        }
+        attachBubbleTouch(
+            indicator,
+            onClick = { collapseToBubbleAnimated() },
+            onLongClick = { setMode(Mode.PANEL) }
+        )
 
         return pill
     }
 
-    private fun quickButton(
-        label: String,
-        danger: Boolean = false,
+    private fun quickIconButton(
+        iconRes: Int,
+        tint: Int,
         action: () -> Unit
-    ) = TextView(context).apply {
-        text = label
-        textSize = 12f
-        typeface = Typeface.DEFAULT_BOLD
-        gravity = Gravity.CENTER
-        setTextColor(if (danger) DANGER else LIME)
-        background = rounded(if (danger) CARD else CARD_HI, dp(14))
+    ) = ImageView(context).apply {
+        setImageResource(iconRes)
+        setColorFilter(tint)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setPadding(dp(8), dp(8), dp(8), dp(8))
+        background = rounded(CARD, dp(12))
         isClickable = true
         setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -481,6 +552,7 @@ class VoiceOverlayManager(
             setPadding(0, dp(8), 0, dp(2))
         }
         panel.addView(statusView)
+
         playerView = text(
             if (state.connected) state.player
             else "Belum terhubung ke Minecraft",
@@ -489,6 +561,7 @@ class VoiceOverlayManager(
             setPadding(0, 0, 0, dp(8))
         }
         panel.addView(playerView)
+
         val scroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -508,6 +581,7 @@ class VoiceOverlayManager(
 
         val pairingLabel = text("PAIRING CODE", 11f, MUTED, true)
         pairingGroup?.addView(pairingLabel)
+
         codeInput = EditText(context).apply {
             hint = "ABC123"
             isSingleLine = true
@@ -589,9 +663,7 @@ class VoiceOverlayManager(
         )
         controlsGroup?.addView(toggleRow)
 
-        inputDeviceView = deviceButton("MIC: Default") {
-            cycleInput()
-        }
+        inputDeviceView = deviceButton("MIC: Default") { cycleInput() }
         controlsGroup?.addView(
             inputDeviceView,
             LinearLayout.LayoutParams(
@@ -599,9 +671,7 @@ class VoiceOverlayManager(
             ).apply { topMargin = dp(10) }
         )
 
-        outputDeviceView = deviceButton("OUT: Default") {
-            cycleOutput()
-        }
+        outputDeviceView = deviceButton("OUT: Default") { cycleOutput() }
         controlsGroup?.addView(
             outputDeviceView,
             LinearLayout.LayoutParams(
@@ -615,9 +685,7 @@ class VoiceOverlayManager(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.BLACK)
             setBackgroundColor(LIME)
-            setOnClickListener {
-                onTestSpeaker()
-            }
+            setOnClickListener { onTestSpeaker() }
         }
         controlsGroup?.addView(
             testSpeakerBtn,
@@ -647,12 +715,9 @@ class VoiceOverlayManager(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(WHITE)
             setBackgroundColor(DANGER)
-            setOnClickListener {
-                onDisconnect()
-            }
+            setOnClickListener { onDisconnect() }
         }
         leaveBtn?.visibility = View.GONE
-
         controlsGroup?.addView(leaveBtn)
 
         panelBody?.addView(controlsGroup)
@@ -755,10 +820,7 @@ class VoiceOverlayManager(
             p.flags = p.flags or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         }
-        try {
-            wm.updateViewLayout(v, p)
-        } catch (_: Exception) {
-        }
+        try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
     }
 
     private fun hideKeyboard() {
@@ -773,25 +835,126 @@ class VoiceOverlayManager(
 
     private fun resetQuickTimer() {
         handler.removeCallbacks(quickCollapse)
-        if (mode == Mode.QUICK) {
+        if (mode == Mode.QUICK && !animating) {
             handler.postDelayed(quickCollapse, QUICK_TIMEOUT)
         }
     }
 
     private fun setMode(next: Mode) {
-        if (mode == next) return
+        if (mode == next || animating) return
+
+        if (mode == Mode.BUBBLE && next == Mode.QUICK) {
+            showQuickAnimated()
+            return
+        }
+        if (mode == Mode.QUICK && next == Mode.BUBBLE) {
+            collapseToBubbleAnimated()
+            return
+        }
+
         save()
         handler.removeCallbacks(quickCollapse)
         mode = next
         buildAndAdd()
     }
 
+    private fun showQuickAnimated() {
+        if (mode == Mode.QUICK || animating) return
+        if (!state.connected) {
+            setMode(Mode.PANEL)
+            return
+        }
+
+        save()
+        handler.removeCallbacks(quickCollapse)
+        animating = true
+        mode = Mode.QUICK
+
+        removeView()
+        val pill = createQuickPill()
+        val p = createWindowParams(bubbleSize, quickHeight)
+        params = p
+
+        try {
+            wm.addView(pill, p)
+            root = pill
+            updateState(state)
+            quickButtonsContainer?.alpha = 0f
+
+            val startW = bubbleSize
+            val endW = quickWidth
+
+            ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 220
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { anim ->
+                    val f = anim.animatedValue as Float
+                    p.width = (startW + (endW - startW) * f).toInt()
+                    quickButtonsContainer?.alpha = f
+                    updateLayout()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        animating = false
+                        resetQuickTimer()
+                    }
+                })
+                start()
+            }
+        } catch (_: Exception) {
+            animating = false
+            mode = Mode.BUBBLE
+            root = null
+            params = null
+        }
+    }
+
+    private fun collapseToBubbleAnimated() {
+        if (mode != Mode.QUICK || animating) return
+
+        val p = params ?: return
+        val view = root ?: return
+        handler.removeCallbacks(quickCollapse)
+        animating = true
+
+        val startW = p.width
+        val startAlpha = quickButtonsContainer?.alpha ?: 1f
+
+        ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 180
+            interpolator = AccelerateInterpolator()
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                p.width = (startW + (bubbleSize - startW) * f).toInt()
+                quickButtonsContainer?.alpha = startAlpha * (1 - f)
+                updateLayout()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    animating = false
+                    mode = Mode.BUBBLE
+                    buildAndAdd()
+                }
+            })
+            start()
+        }
+    }
+
     private fun attachDrag(view: View) {
-        view.setOnTouchListener(DragTouchListener {})
+        view.setOnTouchListener(DragTouchListener())
+    }
+
+    private fun attachBubbleTouch(
+        view: View,
+        onClick: (() -> Unit)? = null,
+        onLongClick: (() -> Unit)? = null
+    ) {
+        view.setOnTouchListener(DragTouchListener(onClick, onLongClick))
     }
 
     private inner class DragTouchListener(
-        private val onClick: (() -> Unit)? = null
+        private val onClick: (() -> Unit)? = null,
+        private val onLongClick: (() -> Unit)? = null
     ) : View.OnTouchListener {
 
         private var downX = 0f
@@ -800,15 +963,13 @@ class VoiceOverlayManager(
         private var startY = 0
         private var moved = false
         private var longPressed = false
+        private var v: View? = null
 
         private val longPressRunnable = Runnable {
             longPressed = true
             v?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            pendingLongClick?.invoke()
+            onLongClick?.invoke()
         }
-
-        private var v: View? = null
-        private var pendingLongClick: (() -> Unit)? = null
 
         override fun onTouch(view: View, event: MotionEvent): Boolean {
             val p = params ?: return false
@@ -822,8 +983,7 @@ class VoiceOverlayManager(
                     startY = p.y
                     moved = false
                     longPressed = false
-                    pendingLongClick = currentLongClick
-                    if (pendingLongClick != null) {
+                    if (onLongClick != null) {
                         handler.postDelayed(longPressRunnable, 380)
                     }
                     return true
@@ -866,24 +1026,12 @@ class VoiceOverlayManager(
         }
     }
 
-    private var currentLongClick: (() -> Unit)? = null
-
-    private fun attachBubbleTouch(
-        view: View,
-        onClick: () -> Unit,
-        onLongClick: () -> Unit
-    ) {
-        currentLongClick = onLongClick
-        view.setOnTouchListener(DragTouchListener(onClick))
-    }
-
     private fun updateLayout() {
         try {
             val view = root ?: return
             val p = params ?: return
             wm.updateViewLayout(view, p)
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun save() {
@@ -895,18 +1043,15 @@ class VoiceOverlayManager(
     }
 
     private fun removeView() {
-        handler.removeCallbacks(quickCollapse)
         root?.let {
-            try {
-                wm.removeView(it)
-            } catch (_: Exception) {
-            }
+            try { wm.removeView(it) } catch (_: Exception) {}
         }
         root = null
         bubbleView = null
         quickPill = null
-        quickMic = null
-        quickAudio = null
+        quickButtonsContainer = null
+        quickMicIcon = null
+        quickAudioIcon = null
         panelBody = null
         statusView = null
         playerView = null
@@ -921,7 +1066,6 @@ class VoiceOverlayManager(
         disconnectBtn = null
         leaveBtn = null
         testSpeakerBtn = null
-        currentLongClick = null
     }
 
     private fun screenWidth() =

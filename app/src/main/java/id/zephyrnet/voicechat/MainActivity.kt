@@ -11,7 +11,10 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,18 +24,21 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import id.zephyrnet.voicechat.audio.AudioDeviceOption
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val BackgroundDark = Color(0xFF101318)
@@ -89,6 +95,8 @@ class MainActivity : ComponentActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
+
         super.onCreate(savedInstanceState)
 
         setContent {
@@ -101,7 +109,7 @@ class MainActivity : ComponentActivity() {
             if (!isFinishing && !isDestroyed) {
                 checkForUpdate(silent = true)
             }
-        }, 1200)
+        }, 1400)
     }
 
     override fun onResume() {
@@ -119,6 +127,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun currentVersion(): String = UpdateChecker.currentVersion(this)
+
     private fun requestVoicePermissions(
         code: String? = null,
         resume: Boolean = false
@@ -295,7 +304,89 @@ private fun ZephyrTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun ZephyrSplash() {
+    var scale by remember { mutableFloatStateOf(0.7f) }
+    var alpha by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(Unit) {
+        animate(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.6f, stiffness = 500f)
+        ) { value, _ -> alpha = value }
+
+        animate(
+            initialValue = 0.7f,
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.5f, stiffness = 300f)
+        ) { value, _ -> scale = value }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BackgroundDark),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                this.alpha = alpha
+            }
+        ) {
+            Image(
+                painter = painterResource(R.drawable.logo),
+                contentDescription = null,
+                modifier = Modifier.size(128.dp)
+            )
+
+            Spacer(Modifier.height(24.dp))
+
+            Text(
+                "ZEPHYR VOICE",
+                color = PrimaryLime,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 4.sp
+            )
+
+            Spacer(Modifier.height(4.dp))
+
+            Text(
+                "MINECRAFT COMPANION",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                letterSpacing = 2.sp
+            )
+        }
+
+        CircularProgressIndicator(
+            color = PrimaryLime,
+            strokeWidth = 2.dp,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 64.dp)
+                .size(28.dp)
+        )
+    }
+}
+
+@Composable
 private fun ZephyrApp(activity: MainActivity) {
+    var showSplash by remember { mutableStateOf(true) }
+
+    LaunchedEffect(Unit) {
+        delay(1400)
+        showSplash = false
+    }
+
+    if (showSplash) {
+        ZephyrSplash()
+        return
+    }
+
     var selectedTab by remember { mutableIntStateOf(0) }
     var pairCode by remember { mutableStateOf("") }
     val state by VoiceForegroundService.state.collectAsState()
@@ -479,11 +570,7 @@ private fun UpdateDialog(
                 }
                 if (error != null) {
                     Spacer(Modifier.height(8.dp))
-                    Text(
-                        error,
-                        fontSize = 12.sp,
-                        color = ErrorColor
-                    )
+                    Text(error, fontSize = 12.sp, color = ErrorColor)
                 }
             }
         },

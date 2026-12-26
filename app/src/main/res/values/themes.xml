@@ -5,4 +5,12 @@
         <item name="android:navigationBarColor">#101318</item>
         <item name="android:windowBackground">#101318</item>
     </style>
+
+    <!-- Custom splash screen -->
+    <style name="Theme.ZephyrVoiceChat.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#101318</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/logo</item>
+        <item name="windowSplashScreenAnimationDuration">400</item>
+        <item name="postSplashScreenTheme">@style/Theme.ZephyrVoiceChat</item>
+    </style>
 </resources>
