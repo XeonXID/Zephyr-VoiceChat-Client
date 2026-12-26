@@ -1,4 +1,3 @@
-
 package id.zephyrnet.voicechat
 
 import android.Manifest
@@ -44,31 +43,22 @@ class VoiceForegroundService : Service() {
     companion object {
         const val ACTION_CONNECT =
             "id.zephyrnet.voicechat.CONNECT"
-
         const val ACTION_RESUME =
             "id.zephyrnet.voicechat.RESUME"
-
         const val ACTION_DISCONNECT =
             "id.zephyrnet.voicechat.DISCONNECT"
-
         const val ACTION_LEAVE_SESSION =
             "id.zephyrnet.voicechat.LEAVE_SESSION"
-
         const val ACTION_MUTE =
             "id.zephyrnet.voicechat.MUTE"
-
         const val ACTION_DEAFEN =
             "id.zephyrnet.voicechat.DEAFEN"
-
         const val ACTION_SHOW_OVERLAY =
             "id.zephyrnet.voicechat.SHOW_OVERLAY"
-
         const val ACTION_SELECT_INPUT =
             "id.zephyrnet.voicechat.SELECT_INPUT"
-
         const val ACTION_SELECT_OUTPUT =
             "id.zephyrnet.voicechat.SELECT_OUTPUT"
-
         const val ACTION_TEST_SPEAKER =
             "id.zephyrnet.voicechat.TEST_SPEAKER"
 
@@ -89,7 +79,6 @@ class VoiceForegroundService : Service() {
                 action = ACTION_CONNECT
                 putExtra("pair_code", code)
             }
-
             startServiceCompat(context, intent)
         }
 
@@ -100,7 +89,6 @@ class VoiceForegroundService : Service() {
             ).apply {
                 action = ACTION_RESUME
             }
-
             startServiceCompat(context, intent)
         }
 
@@ -111,7 +99,6 @@ class VoiceForegroundService : Service() {
             ).setAction(action).apply {
                 if (deviceId != null) putExtra("device_id", deviceId)
             }
-
             startServiceCompat(context, intent)
         }
 
@@ -142,7 +129,6 @@ class VoiceForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-
         createNotificationChannel()
         startAsForeground()
     }
@@ -152,9 +138,9 @@ class VoiceForegroundService : Service() {
         flags: Int,
         startId: Int
     ): Int {
+        shuttingDown = false
 
         when (intent?.action) {
-
             ACTION_CONNECT -> {
                 val code = intent.getStringExtra("pair_code").orEmpty()
                 connect(code)
@@ -162,7 +148,6 @@ class VoiceForegroundService : Service() {
 
             ACTION_RESUME -> {
                 val token = savedToken()
-
                 if (token.isNullOrBlank()) {
                     updateStatus("Tidak ada sesi tersimpan · lakukan Pair")
                 } else {
@@ -170,32 +155,26 @@ class VoiceForegroundService : Service() {
                 }
             }
 
-            ACTION_DISCONNECT -> {
-                disconnectAndStop()
-            }
+            ACTION_DISCONNECT -> disconnectAndStop()
 
-            ACTION_LEAVE_SESSION -> {
-                leaveSessionAndStop()
-            }
+            ACTION_LEAVE_SESSION -> leaveSessionAndStop()
 
-            ACTION_MUTE -> {
-                setMuted(!muted)
-            }
+            ACTION_MUTE -> setMuted(!muted)
 
-            ACTION_DEAFEN -> {
-                setDeafened(!deafened)
-            }
+            ACTION_DEAFEN -> setDeafened(!deafened)
 
-            ACTION_SHOW_OVERLAY -> {
-                showOverlay()
-            }
+            ACTION_SHOW_OVERLAY -> showOverlay()
 
             ACTION_SELECT_INPUT -> {
-                intent.getIntExtra("device_id", -1).takeIf { it >= 0 }?.let(::selectInput)
+                intent.getIntExtra("device_id", -1)
+                    .takeIf { it >= 0 }
+                    ?.let(::selectInput)
             }
 
             ACTION_SELECT_OUTPUT -> {
-                intent.getIntExtra("device_id", -1).takeIf { it >= 0 }?.let(::selectOutput)
+                intent.getIntExtra("device_id", -1)
+                    .takeIf { it >= 0 }
+                    ?.let(::selectOutput)
             }
 
             ACTION_TEST_SPEAKER -> {
@@ -203,9 +182,7 @@ class VoiceForegroundService : Service() {
             }
 
             null -> {
-                // Android may recreate a START_STICKY service.
                 val token = savedToken()
-
                 if (
                     !token.isNullOrBlank() &&
                     gateway == null &&
@@ -217,6 +194,13 @@ class VoiceForegroundService : Service() {
         }
 
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!_state.value.connected && !connecting) {
+            disconnectAndStop()
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun createNotificationChannel() {
@@ -245,10 +229,7 @@ class VoiceForegroundService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             )
         } else {
-            startForeground(
-                NOTIFICATION_ID,
-                notification
-            )
+            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
@@ -277,15 +258,16 @@ class VoiceForegroundService : Service() {
     }
 
     private fun updateStatus(message: String) {
+        if (shuttingDown) return
+
         _state.value = _state.value.copy(status = message)
 
         mainHandler.post {
+            if (shuttingDown) return@post
+
             try {
                 getSystemService(NotificationManager::class.java)
-                    .notify(
-                        NOTIFICATION_ID,
-                        notification(message)
-                    )
+                    .notify(NOTIFICATION_ID, notification(message))
             } catch (t: Throwable) {
                 Log.w("ZephyrService", "Notification update failed", t)
             }
@@ -303,11 +285,8 @@ class VoiceForegroundService : Service() {
         getSharedPreferences(PREFS, MODE_PRIVATE)
             .edit()
             .apply {
-                if (token.isNullOrBlank()) {
-                    remove(TOKEN_KEY)
-                } else {
-                    putString(TOKEN_KEY, token)
-                }
+                if (token.isNullOrBlank()) remove(TOKEN_KEY)
+                else putString(TOKEN_KEY, token)
             }
             .apply()
     }
@@ -323,7 +302,6 @@ class VoiceForegroundService : Service() {
             return
         }
 
-        // A new pairing code starts a new pairing attempt.
         saveToken(null)
 
         muted = false
@@ -366,7 +344,6 @@ class VoiceForegroundService : Service() {
 
         connecting = true
 
-        // Stop any old local connection without deleting its saved token.
         gateway?.disconnectPreservingSession()
         gateway = null
 
@@ -385,6 +362,11 @@ class VoiceForegroundService : Service() {
             },
             onStatus = { message ->
                 updateStatus(message)
+            },
+            onMicLevel = { level ->
+                if (!shuttingDown) {
+                    overlay?.updateMicLevel(level)
+                }
             }
         )
 
@@ -418,8 +400,6 @@ class VoiceForegroundService : Service() {
                 if (!newToken.isNullOrBlank()) {
                     saveToken(newToken)
                 } else if (token != null) {
-                    // Keep the existing token when resuming if the
-                    // Gateway does not send a replacement token.
                     saveToken(token)
                 }
 
@@ -455,7 +435,9 @@ class VoiceForegroundService : Service() {
                 )
 
                 updateStatus(_state.value.status)
-                showOverlayIfAllowed()
+                if (overlay != null) {
+                    overlay?.updateState(_state.value)
+                }
             },
 
             onAudioOut = { pcm, gain ->
@@ -463,18 +445,21 @@ class VoiceForegroundService : Service() {
             },
 
             onDisconnected = {
-                // Stop local audio while the Gateway is disconnected.
-                engine.stop()
-                releaseWakeLock()
+                if (!shuttingDown) {
+                    engine.stop()
+                    releaseWakeLock()
 
-                mainHandler.post {
-                    _state.value = _state.value.copy(
-                        connected = false,
-                        player = "No Minecraft player linked",
-                        audioActive = false
-                    )
+                    mainHandler.post {
+                        if (shuttingDown) return@post
 
-                    overlay?.updateState(_state.value)
+                        _state.value = _state.value.copy(
+                            connected = false,
+                            player = "No Minecraft player linked",
+                            audioActive = false
+                        )
+
+                        overlay?.updateState(_state.value)
+                    }
                 }
             }
         )
@@ -510,16 +495,11 @@ class VoiceForegroundService : Service() {
         audio?.setMuted(value)
         gateway?.sendToggle("browser_mute", value)
 
-        _state.value = _state.value.copy(
-            muted = value
-        )
+        _state.value = _state.value.copy(muted = value)
 
         updateStatus(
-            if (value) {
-                "Microphone muted"
-            } else {
-                "Microphone active"
-            }
+            if (value) "Microphone muted"
+            else "Microphone active"
         )
     }
 
@@ -529,16 +509,11 @@ class VoiceForegroundService : Service() {
         audio?.setDeafened(value)
         gateway?.sendToggle("browser_deafen", value)
 
-        _state.value = _state.value.copy(
-            deafened = value
-        )
+        _state.value = _state.value.copy(deafened = value)
 
         updateStatus(
-            if (value) {
-                "Audio output disabled"
-            } else {
-                "Audio output active"
-            }
+            if (value) "Audio output disabled"
+            else "Audio output active"
         )
     }
 
@@ -547,27 +522,21 @@ class VoiceForegroundService : Service() {
             overlay = VoiceOverlayManager(
                 context = this,
 
-                onMute = {
-                    setMuted(!muted)
-                },
-
-                onDeafen = {
-                    setDeafened(!deafened)
-                },
+                onMute = { setMuted(!muted) },
+                onDeafen = { setDeafened(!deafened) },
 
                 onClose = {
                     _state.value = _state.value.copy(
                         overlayActive = false
                     )
+                    if (!_state.value.connected && !connecting) {
+                        disconnectAndStop()
+                    }
                 },
 
-                onConnect = { code ->
-                    connect(code)
-                },
+                onConnect = { code -> connect(code) },
 
-                onDisconnect = {
-                    disconnectAndStop()
-                },
+                onDisconnect = { disconnectAndStop() },
 
                 onSelectInput = { id -> selectInput(id) },
                 onSelectOutput = { id -> selectOutput(id) },
@@ -585,18 +554,15 @@ class VoiceForegroundService : Service() {
         manager.updateState(_state.value)
         manager.show()
 
-        _state.value = _state.value.copy(
-            overlayActive = true
-        )
+        _state.value = _state.value.copy(overlayActive = true)
     }
 
     private fun showOverlay() {
-        if (!_state.value.connected) {
-            updateStatus("Hubungkan Minecraft terlebih dahulu")
-            return
-        }
-
         showOverlayIfAllowed()
+
+        if (!_state.value.connected) {
+            updateStatus("Overlay aktif · belum terhubung")
+        }
     }
 
     private fun acquireWakeLock() {
@@ -626,22 +592,15 @@ class VoiceForegroundService : Service() {
         wakeLock = null
     }
 
-    /**
-     * Normal disconnect:
-     * - Closes WebSocket.
-     * - Preserves the session token.
-     * - Stops microphone and speaker engine.
-     * - Hides overlay.
-     * - Releases wake lock.
-     * - Stops foreground service.
-     */
     private fun disconnectAndStop() {
         if (shuttingDown) return
         shuttingDown = true
         connecting = false
+        mainHandler.removeCallbacksAndMessages(null)
 
-        gateway?.disconnectPreservingSession()
+        val g = gateway
         gateway = null
+        g?.disconnectPreservingSession()
 
         audio?.stop()
         audio = null
@@ -662,21 +621,25 @@ class VoiceForegroundService : Service() {
             }
         )
 
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+            stopForeground(true)
+        }
         stopSelf()
     }
 
-    /**
-     * Explicitly leave the Minecraft session.
-     * This is different from normal disconnect.
-     */
     private fun leaveSessionAndStop() {
         if (shuttingDown) return
+
         shuttingDown = true
         connecting = false
 
-        gateway?.leaveSession()
+        mainHandler.removeCallbacksAndMessages(null)
+
+        val g = gateway
         gateway = null
+        g?.leaveSession()
 
         audio?.stop()
         audio = null
@@ -695,17 +658,23 @@ class VoiceForegroundService : Service() {
             status = "Keluar dari sesi Minecraft"
         )
 
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+            stopForeground(true)
+        }
         stopSelf()
     }
 
     override fun onDestroy() {
         connecting = false
+        shuttingDown = true
 
-        // If the Android service is destroyed unexpectedly,
-        // close the local connection but preserve the saved token.
-        gateway?.disconnectPreservingSession()
+        mainHandler.removeCallbacksAndMessages(null)
+
+        val g = gateway
         gateway = null
+        g?.disconnectPreservingSession()
 
         audio?.stop()
         audio = null

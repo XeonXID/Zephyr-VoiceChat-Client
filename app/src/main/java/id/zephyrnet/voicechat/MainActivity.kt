@@ -1,4 +1,3 @@
-
 package id.zephyrnet.voicechat
 
 import android.Manifest
@@ -29,6 +28,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import id.zephyrnet.voicechat.audio.AudioDeviceOption
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 private val BackgroundDark = Color(0xFF101318)
 private val SurfaceDark = Color(0xFF1B2028)
@@ -42,6 +47,13 @@ class MainActivity : ComponentActivity() {
 
     private var pendingPairCode: String? = null
     private var pendingResume = false
+    var pendingUpdate by mutableStateOf<UpdateChecker.ReleaseInfo?>(null)
+    var updateProgress by mutableStateOf<Int?>(null)
+    var updateError by mutableStateOf<String?>(null)
+    private var pendingInstallInfo: UpdateChecker.ReleaseInfo? = null
+    private var updateJob: Job? = null
+    private val updateScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val permissionLauncher =
         registerForActivityResult(
@@ -71,13 +83,8 @@ class MainActivity : ComponentActivity() {
             }
 
             when {
-                code != null -> {
-                    VoiceForegroundService.start(this, code)
-                }
-
-                resume -> {
-                    VoiceForegroundService.resumeSavedSession(this)
-                }
+                code != null -> VoiceForegroundService.start(this, code)
+                resume -> VoiceForegroundService.resumeSavedSession(this)
             }
         }
 
@@ -89,8 +96,29 @@ class MainActivity : ComponentActivity() {
                 ZephyrApp(this)
             }
         }
+
+        window.decorView.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                checkForUpdate(silent = true)
+            }
+        }, 1200)
     }
 
+    override fun onResume() {
+        super.onResume()
+        val info = pendingInstallInfo
+        if (info != null && UpdateChecker.canInstall(this)) {
+            pendingInstallInfo = null
+            startUpdateDownload(info)
+        }
+    }
+
+    override fun onDestroy() {
+        updateScope.cancel()
+        super.onDestroy()
+    }
+
+    fun currentVersion(): String = UpdateChecker.currentVersion(this)
     private fun requestVoicePermissions(
         code: String? = null,
         resume: Boolean = false
@@ -147,7 +175,6 @@ class MainActivity : ComponentActivity() {
             ).show()
             return
         }
-
         requestVoicePermissions(code = code.trim())
     }
 
@@ -171,6 +198,80 @@ class MainActivity : ComponentActivity() {
                 this,
                 VoiceForegroundService.ACTION_SHOW_OVERLAY
             )
+        }
+    }
+
+    fun checkForUpdate(silent: Boolean) {
+        if (updateJob?.isActive == true) return
+
+        updateJob = updateScope.launch {
+            val current = currentVersion()
+            val info = UpdateChecker.checkLatest(current)
+
+            if (info == null) {
+                if (!silent) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Anda sudah memakai versi terbaru",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                return@launch
+            }
+
+            pendingUpdate = info
+            updateProgress = null
+            updateError = null
+        }
+    }
+
+    fun dismissUpdate() {
+        pendingUpdate = null
+        updateProgress = null
+        updateError = null
+    }
+
+    fun startUpdateDownload() {
+        val info = pendingUpdate ?: return
+
+        if (!UpdateChecker.canInstall(this)) {
+            pendingInstallInfo = info
+            UpdateChecker.openInstallPermission(this)
+            Toast.makeText(
+                this,
+                "Izinkan install dari aplikasi ini lalu kembali",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        pendingUpdate = null
+        startUpdateDownload(info)
+    }
+
+    private fun startUpdateDownload(info: UpdateChecker.ReleaseInfo) {
+        updateProgress = 0
+        updateError = null
+
+        updateJob = updateScope.launch {
+            val file = UpdateChecker.downloadApk(
+                this@MainActivity,
+                info
+            ) { pct ->
+                updateProgress = pct
+            }
+
+            updateProgress = null
+
+            if (file == null) {
+                updateError = "Gagal mengunduh update"
+                return@launch
+            }
+
+            val launched = UpdateChecker.installApk(this@MainActivity, file)
+            if (!launched) {
+                pendingInstallInfo = info
+            }
         }
     }
 }
@@ -197,8 +298,27 @@ private fun ZephyrTheme(content: @Composable () -> Unit) {
 private fun ZephyrApp(activity: MainActivity) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var pairCode by remember { mutableStateOf("") }
-
     val state by VoiceForegroundService.state.collectAsState()
+    val pendingUpdate = activity.pendingUpdate
+    if (pendingUpdate != null) {
+        UpdateDialog(
+            info = pendingUpdate,
+            progress = activity.updateProgress,
+            error = activity.updateError,
+            onDownload = { activity.startUpdateDownload() },
+            onDismiss = { activity.dismissUpdate() }
+        )
+    }
+
+    val prog = activity.updateProgress
+    val err = activity.updateError
+    if (pendingUpdate == null && (prog != null || err != null)) {
+        UpdateProgressDialog(
+            progress = prog,
+            error = err,
+            onDismiss = { activity.dismissUpdate() }
+        )
+    }
 
     Scaffold(
         containerColor = BackgroundDark,
@@ -214,12 +334,8 @@ private fun ZephyrApp(activity: MainActivity) {
                     NavigationBarItem(
                         selected = selectedTab == index,
                         onClick = { selectedTab = index },
-                        icon = {
-                            Text(symbols[index], fontSize = 22.sp)
-                        },
-                        label = {
-                            Text(label, fontSize = 11.sp)
-                        },
+                        icon = { Text(symbols[index], fontSize = 22.sp) },
+                        label = { Text(label, fontSize = 11.sp) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = PrimaryLime,
                             selectedTextColor = PrimaryLime,
@@ -232,7 +348,6 @@ private fun ZephyrApp(activity: MainActivity) {
             }
         }
     ) { padding ->
-
         Column(
             Modifier
                 .fillMaxSize()
@@ -249,102 +364,188 @@ private fun ZephyrApp(activity: MainActivity) {
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 when (selectedTab) {
+                    0 -> HomePage(
+                        state = state,
+                        onPair = { selectedTab = 1 },
+                        onVoice = { selectedTab = 2 },
+                        onResume = { activity.resumeVoice() }
+                    )
 
-                    0 -> {
-                        HomePage(
-                            state = state,
-                            onPair = { selectedTab = 1 },
-                            onVoice = { selectedTab = 2 },
-                            onResume = { activity.resumeVoice() }
-                        )
-                    }
+                    1 -> PairPage(
+                        code = pairCode,
+                        onCodeChange = { pairCode = it },
+                        onConnect = { activity.connectVoice(pairCode) }
+                    )
 
-                    1 -> {
-                        PairPage(
-                            code = pairCode,
-                            onCodeChange = { pairCode = it },
-                            onConnect = {
-                                activity.connectVoice(pairCode)
-                            }
-                        )
-                    }
+                    2 -> VoicePage(
+                        state = state,
+                        onMute = {
+                            VoiceForegroundService.command(
+                                activity,
+                                VoiceForegroundService.ACTION_MUTE
+                            )
+                        },
+                        onDeafen = {
+                            VoiceForegroundService.command(
+                                activity,
+                                VoiceForegroundService.ACTION_DEAFEN
+                            )
+                        },
+                        onSelectInput = { id ->
+                            VoiceForegroundService.command(
+                                activity,
+                                VoiceForegroundService.ACTION_SELECT_INPUT,
+                                id
+                            )
+                        },
+                        onSelectOutput = { id ->
+                            VoiceForegroundService.command(
+                                activity,
+                                VoiceForegroundService.ACTION_SELECT_OUTPUT,
+                                id
+                            )
+                        },
+                        onTestSpeaker = {
+                            VoiceForegroundService.command(
+                                activity,
+                                VoiceForegroundService.ACTION_TEST_SPEAKER
+                            )
+                        },
+                        onOverlay = {
+                            activity.openOverlaySettings()
+                        },
+                        onDisconnect = {
+                            VoiceForegroundService.command(
+                                activity,
+                                VoiceForegroundService.ACTION_DISCONNECT
+                            )
+                        },
+                        onLeaveSession = {
+                            VoiceForegroundService.command(
+                                activity,
+                                VoiceForegroundService.ACTION_LEAVE_SESSION
+                            )
+                        }
+                    )
 
-                    2 -> {
-                        VoicePage(
-                            state = state,
-
-                            onMute = {
-                                VoiceForegroundService.command(
-                                    activity,
-                                    VoiceForegroundService.ACTION_MUTE
-                                )
-                            },
-
-                            onDeafen = {
-                                VoiceForegroundService.command(
-                                    activity,
-                                    VoiceForegroundService.ACTION_DEAFEN
-                                )
-                            },
-
-                            onSelectInput = { id ->
-                                VoiceForegroundService.command(
-                                    activity,
-                                    VoiceForegroundService.ACTION_SELECT_INPUT,
-                                    id
-                                )
-                            },
-
-                            onSelectOutput = { id ->
-                                VoiceForegroundService.command(
-                                    activity,
-                                    VoiceForegroundService.ACTION_SELECT_OUTPUT,
-                                    id
-                                )
-                            },
-
-                            onTestSpeaker = {
-                                VoiceForegroundService.command(
-                                    activity,
-                                    VoiceForegroundService.ACTION_TEST_SPEAKER
-                                )
-                            },
-
-                            onOverlay = {
-                                if (state.connected) {
-                                    activity.openOverlaySettings()
-                                } else {
-                                    Toast.makeText(
-                                        activity,
-                                        "Hubungkan Minecraft terlebih dahulu",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            },
-
-                            onDisconnect = {
-                                VoiceForegroundService.command(
-                                    activity,
-                                    VoiceForegroundService.ACTION_DISCONNECT
-                                )
-                            },
-
-                            onLeaveSession = {
-                                VoiceForegroundService.command(
-                                    activity,
-                                    VoiceForegroundService.ACTION_LEAVE_SESSION
-                                )
-                            }
-                        )
-                    }
-
-                    else -> {
-                        SettingsPage(activity)
-                    }
+                    else -> SettingsPage(
+                        activity = activity,
+                        onCheckUpdate = {
+                            activity.checkForUpdate(silent = false)
+                        }
+                    )
                 }
             }
         }
     }
+}
+
+@Composable
+private fun UpdateDialog(
+    info: UpdateChecker.ReleaseInfo,
+    progress: Int?,
+    error: String?,
+    onDownload: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { if (progress == null) onDismiss() },
+        containerColor = SurfaceDark,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Update ${info.version} tersedia") },
+        text = {
+            Column {
+                Text(
+                    info.notes.takeIf { it.isNotBlank() }
+                        ?: "Versi baru tersedia.",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+                Spacer(Modifier.height(12.dp))
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { progress / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = PrimaryLime,
+                        trackColor = SurfaceVariantDark
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Mengunduh… $progress%",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                }
+                if (error != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        error,
+                        fontSize = 12.sp,
+                        color = ErrorColor
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (progress == null) {
+                TextButton(onClick = onDownload) {
+                    Text("DOWNLOAD", color = PrimaryLime)
+                }
+            }
+        },
+        dismissButton = {
+            if (progress == null) {
+                TextButton(onClick = onDismiss) {
+                    Text("NANTI", color = TextSecondary)
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun UpdateProgressDialog(
+    progress: Int?,
+    error: String?,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { if (error != null) onDismiss() },
+        containerColor = SurfaceDark,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Text(
+                if (error != null) "Update gagal"
+                else "Mengunduh update…"
+            )
+        },
+        text = {
+            Column {
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { progress / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = PrimaryLime,
+                        trackColor = SurfaceVariantDark
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text("$progress%", fontSize = 12.sp)
+                }
+                if (error != null) {
+                    Text(error, color = ErrorColor, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            if (error != null) {
+                TextButton(onClick = onDismiss) {
+                    Text("TUTUP", color = PrimaryLime)
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -370,7 +571,6 @@ private fun TopBar(connected: Boolean) {
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
             )
-
             Text(
                 "MINECRAFT COMPANION",
                 fontSize = 10.sp,
@@ -380,18 +580,12 @@ private fun TopBar(connected: Boolean) {
         }
 
         Surface(
-            color = if (connected) {
-                Color(0xFF24351C)
-            } else {
-                SurfaceVariantDark
-            },
+            color = if (connected) Color(0xFF24351C)
+            else SurfaceVariantDark,
             shape = RoundedCornerShape(50)
         ) {
             Row(
-                Modifier.padding(
-                    horizontal = 11.dp,
-                    vertical = 7.dp
-                ),
+                Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -399,9 +593,7 @@ private fun TopBar(connected: Boolean) {
                     color = if (connected) PrimaryLime else TextSecondary,
                     fontSize = 9.sp
                 )
-
                 Spacer(Modifier.width(6.dp))
-
                 Text(
                     if (connected) "LIVE" else "OFFLINE",
                     fontSize = 10.sp,
@@ -428,7 +620,6 @@ private fun HomePage(
         lineHeight = 39.sp,
         fontWeight = FontWeight.Bold
     )
-
     Text(
         "Stay connected to your Minecraft world.",
         color = TextSecondary,
@@ -444,11 +635,7 @@ private fun HomePage(
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                "CONNECTION",
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
+            Text("CONNECTION", color = TextSecondary, fontSize = 11.sp)
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -457,19 +644,15 @@ private fun HomePage(
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
                 )
-
                 Text(
                     if (state.connected) "●" else "○",
-                    color = if (state.connected) PrimaryLime else TextSecondary,
+                    color = if (state.connected) PrimaryLime
+                    else TextSecondary,
                     fontSize = 22.sp
                 )
             }
 
-            Text(
-                state.status,
-                color = TextSecondary,
-                fontSize = 13.sp
-            )
+            Text(state.status, color = TextSecondary, fontSize = 13.sp)
 
             HorizontalDivider(color = SurfaceVariantDark)
 
@@ -482,11 +665,8 @@ private fun HomePage(
     }
 
     PrimaryButton(
-        text = if (state.connected) {
-            "OPEN VOICE CONTROLS"
-        } else {
-            "PAIR MINECRAFT"
-        },
+        text = if (state.connected) "OPEN VOICE CONTROLS"
+        else "PAIR MINECRAFT",
         onClick = if (state.connected) onVoice else onPair
     )
 
@@ -508,24 +688,14 @@ private fun HomePage(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(18.dp)) {
-            Text(
-                "AUDIO ENGINE",
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
-
+            Text("AUDIO ENGINE", color = TextSecondary, fontSize = 11.sp)
             Spacer(Modifier.height(8.dp))
-
             Text(
-                if (state.audioActive) {
-                    "Audio is running"
-                } else {
-                    "Waiting for connection"
-                },
+                if (state.audioActive) "Audio is running"
+                else "Waiting for connection",
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp
             )
-
             Text(
                 "48 kHz · Mono · PCM 16-bit",
                 color = TextSecondary,
@@ -555,11 +725,7 @@ private fun PairPage(
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text(
-                "PAIRING CODE",
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
+            Text("PAIRING CODE", color = TextSecondary, fontSize = 11.sp)
 
             OutlinedTextField(
                 value = code,
@@ -617,19 +783,12 @@ private fun VoicePage(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text("PLAYER", color = TextSecondary, fontSize = 11.sp)
-
             Text(
                 state.player,
                 fontSize = 21.sp,
                 fontWeight = FontWeight.Bold
             )
-
-            Text(
-                state.status,
-                color = TextSecondary,
-                fontSize = 13.sp
-            )
-
+            Text(state.status, color = TextSecondary, fontSize = 13.sp)
             HorizontalDivider(color = SurfaceVariantDark)
 
             SettingRow(
@@ -638,7 +797,6 @@ private fun VoicePage(
                 if (state.muted) "MIC OFF" else "MIC ON",
                 onMute
             )
-
             SettingRow(
                 "Speaker",
                 if (state.deafened) "Disabled" else "Active",
@@ -675,7 +833,7 @@ private fun VoicePage(
     PrimaryButton(
         text = "SHOW FLOATING CONTROLS",
         onClick = onOverlay,
-        enabled = state.connected
+        enabled = true
     )
 
     OutlinedButton(
@@ -689,10 +847,7 @@ private fun VoicePage(
             contentColor = ErrorColor
         )
     ) {
-        Text(
-            "DISCONNECT · KEEP SESSION",
-            fontWeight = FontWeight.Bold
-        )
+        Text("DISCONNECT · KEEP SESSION", fontWeight = FontWeight.Bold)
     }
 
     OutlinedButton(
@@ -706,10 +861,7 @@ private fun VoicePage(
             contentColor = ErrorColor
         )
     ) {
-        Text(
-            "LEAVE SESSION",
-            fontWeight = FontWeight.Bold
-        )
+        Text("LEAVE SESSION", fontWeight = FontWeight.Bold)
     }
 }
 
@@ -724,9 +876,8 @@ private fun DeviceSelector(
 ) {
     var expanded by remember { mutableStateOf(false) }
 
-    val selected = devices.firstOrNull {
-        it.id == selectedId
-    } ?: devices.firstOrNull()
+    val selected = devices.firstOrNull { it.id == selectedId }
+        ?: devices.firstOrNull()
 
     Surface(
         color = SurfaceDark,
@@ -756,7 +907,6 @@ private fun DeviceSelector(
                         modifier = Modifier.weight(1f),
                         color = TextPrimary
                     )
-
                     Text("▾", color = PrimaryLime)
                 }
 
@@ -766,9 +916,7 @@ private fun DeviceSelector(
                 ) {
                     devices.forEach { device ->
                         DropdownMenuItem(
-                            text = {
-                                Text(device.label)
-                            },
+                            text = { Text(device.label) },
                             onClick = {
                                 expanded = false
                                 onSelected(device.id)
@@ -791,14 +939,8 @@ private fun SettingRow(
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, fontWeight = FontWeight.Bold)
-
-            Text(
-                subtitle,
-                color = TextSecondary,
-                fontSize = 12.sp
-            )
+            Text(subtitle, color = TextSecondary, fontSize = 12.sp)
         }
-
         FilledTonalButton(
             onClick = onClick,
             shape = RoundedCornerShape(12.dp)
@@ -809,7 +951,10 @@ private fun SettingRow(
 }
 
 @Composable
-private fun SettingsPage(activity: MainActivity) {
+private fun SettingsPage(
+    activity: MainActivity,
+    onCheckUpdate: () -> Unit
+) {
     PageHeading(
         "Settings",
         "Configure your Zephyr companion."
@@ -824,22 +969,42 @@ private fun SettingsPage(activity: MainActivity) {
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text(
-                "FLOATING WINDOW",
-                fontWeight = FontWeight.Bold
-            )
-
+            Text("FLOATING WINDOW", fontWeight = FontWeight.Bold)
             Text(
                 "Allow Zephyr to display floating controls over Minecraft.",
                 color = TextSecondary,
                 fontSize = 13.sp
             )
-
             PrimaryButton(
                 text = "OVERLAY PERMISSION",
-                onClick = {
-                    activity.openOverlaySettings()
-                }
+                onClick = { activity.openOverlaySettings() }
+            )
+        }
+    }
+
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("UPDATE", fontWeight = FontWeight.Bold)
+            Text(
+                "Versi terpasang: ${activity.currentVersion()}",
+                color = TextSecondary,
+                fontSize = 13.sp
+            )
+            Text(
+                "Cek pembaruan dari GitHub. Jika setuju, APK diunduh langsung di dalam aplikasi.",
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+            PrimaryButton(
+                text = "CHECK FOR UPDATES",
+                onClick = onCheckUpdate
             )
         }
     }
@@ -851,16 +1016,13 @@ private fun SettingsPage(activity: MainActivity) {
     ) {
         Column(Modifier.padding(18.dp)) {
             Text("ABOUT", fontWeight = FontWeight.Bold)
-
             Spacer(Modifier.height(8.dp))
-
             Text(
                 "Zephyr VoiceChat Client",
                 color = TextSecondary
             )
-
             Text(
-                "Android native · Material Design 3",
+                "Android native · Material Design 3 · v${activity.currentVersion()}",
                 color = TextSecondary,
                 fontSize = 12.sp
             )
@@ -874,13 +1036,11 @@ private fun PageHeading(
     subtitle: String
 ) {
     Spacer(Modifier.height(10.dp))
-
     Text(
         title,
         fontSize = 28.sp,
         fontWeight = FontWeight.Bold
     )
-
     Text(
         subtitle,
         color = TextSecondary,

@@ -65,9 +65,6 @@ class VoiceGatewayClient(
 
         pairCode = normalized.takeIf { it.isNotBlank() }
         resumeToken = cleanToken
-
-        // A resumed session is not considered established until the
-        // Gateway confirms browser_paired again.
         sessionEstablished = false
 
         openSocket()
@@ -173,8 +170,6 @@ class VoiceGatewayClient(
                         }
 
                         "resume_failed" -> {
-                            // The Gateway rejected the saved token.
-                            // The user must create a fresh pairing code.
                             resumeToken = null
                             sessionEstablished = false
 
@@ -498,7 +493,6 @@ class VoiceGatewayClient(
     }
 
     fun shutdown() {
-        // Shutdown is a normal disconnect, not a session leave.
         disconnectPreservingSession()
 
         http.dispatcher.cancelAll()
