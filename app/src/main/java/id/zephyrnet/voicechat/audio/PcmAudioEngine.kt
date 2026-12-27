@@ -31,7 +31,7 @@ class PcmAudioEngine(
     private val audioManager: AudioManager,
     private val onCapturedFrame: (ByteArray) -> Unit,
     private val onStatus: (String) -> Unit,
-    private val onMicLevel: (Float) -> Unit = {},
+    private val onMicLevel: (Float, Boolean) -> Unit = { _, _ -> },
     initialSettings: AudioSettings = AudioSettings()
 ) {
     companion object {
@@ -73,7 +73,8 @@ class PcmAudioEngine(
     @Volatile private var nextPlayTimeSec = 0.0
     @Volatile private var originalAudioMode: Int = AudioManager.MODE_NORMAL
     private val micGain = AtomicReference(1.0f)
-    private val noiseGateEnabled = AtomicBoolean(true)
+    private val micThreshold = AtomicReference(0.025f)
+    private val noiseGateEnabled = AtomicBoolean(false)
     private val noiseGateThreshold = AtomicReference(0.015f)
     private val halfDuplexTailMs = AtomicLong(150L)
     private val agcEnabled = AtomicBoolean(false)
@@ -99,11 +100,33 @@ class PcmAudioEngine(
         currentSettings = s
 
         micGain.set(s.micGain.coerceIn(0.1f, 3.0f))
+        micThreshold.set(s.micThreshold.coerceIn(0.001f, 0.5f))
         noiseGateEnabled.set(s.noiseGateEnabled)
         noiseGateThreshold.set(s.noiseGateThreshold.coerceIn(0.001f, 0.2f))
         halfDuplexTailMs.set(s.halfDuplexTailMs.toLong().coerceIn(20L, 500L))
         agcEnabled.set(s.agcEnabled)
         softwareAec?.delaySamples = s.softwareAecDelayMs * SAMPLE_RATE / 1000
+
+        try {
+            val ns = noiseSuppressor
+            if (s.noiseGateEnabled) {
+                if (ns == null && recorder != null && recorder!!.audioSessionId > 0) {
+                    if (NoiseSuppressor.isAvailable()) {
+                        noiseSuppressor = NoiseSuppressor.create(recorder!!.audioSessionId)
+                        noiseSuppressor?.enabled = true
+                        hardwareNsActive = noiseSuppressor?.enabled == true
+                    }
+                } else if (ns != null) {
+                    ns.enabled = true
+                    hardwareNsActive = ns.enabled
+                }
+            } else {
+                ns?.enabled = false
+                hardwareNsActive = false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Live noise suppressor toggle failed", t)
+        }
 
         try {
             val agc = autoGainControl
@@ -130,8 +153,9 @@ class PcmAudioEngine(
 
         Log.i(
             TAG,
-            "applySettings: micGain=${s.micGain} ng=${s.noiseGateEnabled} " +
-                "thr=${s.noiseGateThreshold} aecMode=${s.aecMode} agc=${s.agcEnabled}"
+            "applySettings: micGain=${s.micGain} micThreshold=${s.micThreshold} " +
+                "ng=${s.noiseGateEnabled} ngThreshold=${s.noiseGateThreshold} " +
+                "aecMode=${s.aecMode} agc=${s.agcEnabled}"
         )
     }
 
@@ -260,7 +284,8 @@ class PcmAudioEngine(
             enableHardwareEffects(
                 sessionId = input.audioSessionId,
                 enableAec = hardwareAllowed,
-                enableAgc = settings.agcEnabled
+                enableAgc = settings.agcEnabled,
+                enableNoiseSuppression = settings.noiseGateEnabled
             )
 
             when (aecMode) {
@@ -365,7 +390,8 @@ class PcmAudioEngine(
     private fun enableHardwareEffects(
         sessionId: Int,
         enableAec: Boolean,
-        enableAgc: Boolean
+        enableAgc: Boolean,
+        enableNoiseSuppression: Boolean
     ) {
         if (enableAec) {
             try {
@@ -388,14 +414,14 @@ class PcmAudioEngine(
         }
 
         try {
-            if (NoiseSuppressor.isAvailable()) {
+            if (enableNoiseSuppression && NoiseSuppressor.isAvailable()) {
                 noiseSuppressor = NoiseSuppressor.create(sessionId)
                 noiseSuppressor?.enabled = true
                 hardwareNsActive = noiseSuppressor?.enabled == true
                 Log.i(TAG, "HW NS: enabled=$hardwareNsActive")
             } else {
                 hardwareNsActive = false
-                Log.w(TAG, "HW NS: not available")
+                Log.i(TAG, "HW NS: off (setting or unavailable)")
             }
         } catch (t: Throwable) {
             hardwareNsActive = false
@@ -492,8 +518,11 @@ class PcmAudioEngine(
                     }
 
                     val level = computeRms(processed)
-                    try { onMicLevel(level) } catch (_: Throwable) {}
+                    val speaking = level >= micThreshold.get()
+                    try { onMicLevel(level, speaking) } catch (_: Throwable) {}
 
+                    // Ignore frames below the user-adjustable microphone threshold.
+                    if (!speaking) continue
                     if (muted.get()) continue
 
                     if (halfDuplexActive) {

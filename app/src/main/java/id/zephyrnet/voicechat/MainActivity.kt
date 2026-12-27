@@ -28,7 +28,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -552,12 +557,16 @@ private fun UpdateDialog(
         title = { Text("Update ${info.version} tersedia") },
         text = {
             Column {
-                Text(
-                    info.notes.takeIf { it.isNotBlank() }
-                        ?: "Versi baru tersedia.",
-                    fontSize = 13.sp,
-                    color = TextSecondary
-                )
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    MarkdownReleaseNotes(
+                        info.notes.takeIf { it.isNotBlank() }
+                            ?: "Versi baru tersedia."
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
                 if (progress != null) {
                     LinearProgressIndicator(
@@ -594,6 +603,73 @@ private fun UpdateDialog(
             }
         }
     )
+}
+
+@Composable
+private fun MarkdownReleaseNotes(markdown: String) {
+    val rendered = remember(markdown) {
+        buildAnnotatedString {
+            markdown.lines().forEachIndexed { index, rawLine ->
+                val line = rawLine.trimEnd()
+                val trimmed = line.trimStart()
+                val heading = trimmed.startsWith("#")
+                val bullet = trimmed.startsWith("- ") || trimmed.startsWith("* ")
+                val numbered = Regex("^\\d+\\. ").containsMatchIn(trimmed)
+                val content = when {
+                    heading -> trimmed.dropWhile { it == '#' }.trim()
+                    bullet -> "• " + trimmed.drop(2)
+                    numbered -> trimmed
+                    else -> trimmed
+                }
+                if (content.isNotEmpty()) {
+                    if (heading) {
+                        withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = TextPrimary)) {
+                            append(content)
+                        }
+                    } else {
+                        appendInlineMarkdown(this, content)
+                    }
+                }
+                if (index != markdown.lines().lastIndex) append("\n")
+            }
+        }
+    }
+    Text(
+        rendered,
+        fontSize = 13.sp,
+        lineHeight = 19.sp,
+        color = TextSecondary
+    )
+}
+
+private fun appendInlineMarkdown(
+    builder: AnnotatedString.Builder,
+    text: String
+) {
+    val token = Regex("\\*\\*(.+?)\\*\\*|\\*(.+?)\\*|`(.+?)`|\\[(.+?)\\]\\((.+?)\\)")
+    var cursor = 0
+    token.findAll(text).forEach { match ->
+        if (match.range.first > cursor) {
+            builder.append(text.substring(cursor, match.range.first))
+        }
+        when {
+            match.groupValues[1].isNotEmpty() ->
+                builder.withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(match.groupValues[1])
+                }
+            match.groupValues[2].isNotEmpty() ->
+                builder.withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    append(match.groupValues[2])
+                }
+            match.groupValues[3].isNotEmpty() ->
+                builder.withStyle(SpanStyle(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)) {
+                    append(match.groupValues[3])
+                }
+            match.groupValues[4].isNotEmpty() -> builder.append(match.groupValues[4])
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < text.length) builder.append(text.substring(cursor))
 }
 
 @Composable
@@ -1130,6 +1206,8 @@ private fun MicrophoneSettingsCard(activity: MainActivity) {
     var settings by remember {
         mutableStateOf(AudioSettingsStore.load(context))
     }
+    var showNoiseWarning by remember { mutableStateOf(false) }
+    var pendingAecMode by remember { mutableStateOf<AecMode?>(null) }
 
     fun update(s: AudioSettings) {
         settings = s
@@ -1176,6 +1254,28 @@ private fun MicrophoneSettingsCard(activity: MainActivity) {
                 fontSize = 11.sp
             )
 
+            Text(
+                "Mic threshold: ${"%.3f".format(settings.micThreshold)}",
+                color = TextPrimary,
+                fontSize = 13.sp
+            )
+            Slider(
+                value = settings.micThreshold,
+                onValueChange = { update(settings.copy(micThreshold = it)) },
+                valueRange = 0.001f..0.150f,
+                steps = 148,
+                colors = SliderDefaults.colors(
+                    thumbColor = PrimaryLime,
+                    activeTrackColor = PrimaryLime,
+                    inactiveTrackColor = SurfaceVariantDark
+                )
+            )
+            Text(
+                "Audio di bawah batas ini diabaikan. Atur saat diam lalu bicara normal; setiap mikrofon punya level berbeda.",
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+
             HorizontalDivider(color = SurfaceVariantDark)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -1190,7 +1290,8 @@ private fun MicrophoneSettingsCard(activity: MainActivity) {
                 Switch(
                     checked = settings.noiseGateEnabled,
                     onCheckedChange = {
-                        update(settings.copy(noiseGateEnabled = it))
+                        if (it) showNoiseWarning = true
+                        else update(settings.copy(noiseGateEnabled = false))
                     },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = PrimaryLime,
@@ -1263,7 +1364,11 @@ private fun MicrophoneSettingsCard(activity: MainActivity) {
                             text = { Text(aecLabels[mode] ?: mode.name) },
                             onClick = {
                                 expanded = false
-                                update(settings.copy(aecMode = mode))
+                                if (mode == AecMode.OFF) {
+                                    update(settings.copy(aecMode = mode))
+                                } else {
+                                    pendingAecMode = mode
+                                }
                             }
                         )
                     }
@@ -1343,6 +1448,56 @@ private fun MicrophoneSettingsCard(activity: MainActivity) {
                 )
             }
         }
+    }
+
+    if (showNoiseWarning) {
+        AlertDialog(
+            onDismissRequest = { showNoiseWarning = false },
+            containerColor = SurfaceDark,
+            title = { Text("Aktifkan noise gate?") },
+            text = {
+                Text(
+                    "Noise gate dapat memotong suara pelan jika threshold terlalu tinggi. Sebaiknya gunakan microphone external atau headset agar suara tidak terlalu kecil.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showNoiseWarning = false
+                    update(settings.copy(noiseGateEnabled = true))
+                }) { Text("AKTIFKAN", color = PrimaryLime) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNoiseWarning = false }) {
+                    Text("BATAL", color = TextSecondary)
+                }
+            }
+        )
+    }
+
+    pendingAecMode?.let { mode ->
+        AlertDialog(
+            onDismissRequest = { pendingAecMode = null },
+            containerColor = SurfaceDark,
+            title = { Text("Aktifkan AEC?") },
+            text = {
+                Text(
+                    "AEC dapat membantu mengurangi echo, tetapi pada beberapa perangkat dapat membuat suara lebih kecil. Sebaiknya gunakan microphone external atau headset. Perubahan mode AEC memerlukan restart audio/reconnect.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    update(settings.copy(aecMode = mode))
+                    pendingAecMode = null
+                }) { Text("LANJUTKAN", color = PrimaryLime) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingAecMode = null }) {
+                    Text("BATAL", color = TextSecondary)
+                }
+            }
+        )
     }
 }
 

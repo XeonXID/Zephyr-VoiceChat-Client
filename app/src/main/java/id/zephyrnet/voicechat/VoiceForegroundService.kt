@@ -19,6 +19,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import id.zephyrnet.voicechat.audio.AudioDeviceOption
+import id.zephyrnet.voicechat.audio.AudioSettings
 import id.zephyrnet.voicechat.audio.AudioSettingsStore
 import id.zephyrnet.voicechat.audio.PcmAudioEngine
 import id.zephyrnet.voicechat.overlay.VoiceOverlayManager
@@ -36,7 +37,8 @@ data class VoiceUiState(
     val inputDevices: List<AudioDeviceOption> = emptyList(),
     val outputDevices: List<AudioDeviceOption> = emptyList(),
     val selectedInputId: Int? = null,
-    val selectedOutputId: Int? = null
+    val selectedOutputId: Int? = null,
+    val audioSettings: AudioSettings = AudioSettings()
 )
 
 class VoiceForegroundService : Service() {
@@ -133,6 +135,9 @@ class VoiceForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        _state.value = _state.value.copy(
+            audioSettings = AudioSettingsStore.load(this)
+        )
         startAsForeground()
     }
 
@@ -187,6 +192,8 @@ class VoiceForegroundService : Service() {
             ACTION_RELOAD_AUDIO_SETTINGS -> {
                 val newSettings = AudioSettingsStore.load(this)
                 audio?.applySettings(newSettings)
+                _state.value = _state.value.copy(audioSettings = newSettings)
+                overlay?.updateState(_state.value)
                 updateStatus("Audio settings applied")
                 Log.i(
                     "ZephyrService",
@@ -326,7 +333,8 @@ class VoiceForegroundService : Service() {
         shuttingDown = false
 
         _state.value = VoiceUiState(
-            status = "Menghubungkan ke Gateway…"
+            status = "Menghubungkan ke Gateway…",
+            audioSettings = AudioSettingsStore.load(this)
         )
 
         startGateway(code, null)
@@ -340,7 +348,8 @@ class VoiceForegroundService : Service() {
         shuttingDown = false
 
         _state.value = VoiceUiState(
-            status = "Memulihkan sesi Gateway…"
+            status = "Memulihkan sesi Gateway…",
+            audioSettings = AudioSettingsStore.load(this)
         )
 
         startGateway("", token)
@@ -382,9 +391,9 @@ class VoiceForegroundService : Service() {
             onStatus = { message ->
                 updateStatus(message)
             },
-            onMicLevel = { level ->
+            onMicLevel = { level, speaking ->
                 if (!shuttingDown) {
-                    overlay?.updateMicLevel(level)
+                    overlay?.updateMicLevel(level, speaking)
                 }
             },
             initialSettings = audioSettings
@@ -447,6 +456,7 @@ class VoiceForegroundService : Service() {
                     outputDevices = engine.getOutputDevices(),
                     selectedInputId = engine.getSelectedInputId(),
                     selectedOutputId = engine.getSelectedOutputId(),
+                    audioSettings = audioSettings,
                     status = if (started) {
                         "Terhubung · audio aktif"
                     } else {
@@ -560,7 +570,13 @@ class VoiceForegroundService : Service() {
 
                 onSelectInput = { id -> selectInput(id) },
                 onSelectOutput = { id -> selectOutput(id) },
-                onTestSpeaker = { audio?.testSpeaker() }
+                onTestSpeaker = { audio?.testSpeaker() },
+                onAudioSettingsChanged = { settings ->
+                    AudioSettingsStore.save(this, settings)
+                    audio?.applySettings(settings)
+                    _state.value = _state.value.copy(audioSettings = settings)
+                    overlay?.updateState(_state.value)
+                }
             )
         }
 
@@ -638,7 +654,8 @@ class VoiceForegroundService : Service() {
                 "Terputus"
             } else {
                 "Terputus · sesi tersimpan"
-            }
+            },
+            audioSettings = AudioSettingsStore.load(this)
         )
 
         try {
@@ -675,7 +692,8 @@ class VoiceForegroundService : Service() {
         deafened = false
 
         _state.value = VoiceUiState(
-            status = "Keluar dari sesi Minecraft"
+            status = "Keluar dari sesi Minecraft",
+            audioSettings = AudioSettingsStore.load(this)
         )
 
         try {

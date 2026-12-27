@@ -3,14 +3,20 @@ package id.zephyrnet.voicechat
 
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
 import android.util.Log
+import okio.ByteString
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.UUID
+import io.github.jaredmdobson.concentus.OpusApplication
+import io.github.jaredmdobson.concentus.OpusDecoder
+import io.github.jaredmdobson.concentus.OpusEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -24,7 +30,11 @@ class VoiceGatewayClient(
         const val GATEWAY_URL = "wss://voice.zephyrnet.my.id/voice"
 
         private const val TAG = "ZephyrGateway"
-        private const val MAX_BUFFERED_BYTES = 512L * 1024L
+        private const val MAX_BUFFERED_BYTES = 256L * 1024L
+        private const val AUDIO_HEADER_SIZE = 26
+        private const val FRAME_SAMPLES = 960
+        private const val MAX_OPUS_PACKET = 1275
+        private val AUDIO_MAGIC = byteArrayOf(0x5A, 0x56, 0x41, 0x31) // ZVA1
     }
 
     private val http = OkHttpClient.Builder()
@@ -45,6 +55,10 @@ class VoiceGatewayClient(
     @Volatile private var retryAttempt = 0
     @Volatile private var reconnectTask: Runnable? = null
     @Volatile private var sessionEstablished = false
+    @Volatile private var pairedUuid: UUID? = null
+    private val opusEncoder = OpusEncoder(48_000, 1, OpusApplication.OPUS_APPLICATION_VOIP)
+    private val opusDecoder = OpusDecoder(48_000, 1)
+    private val opusLock = Any()
 
     @Synchronized
     fun connectAndPair(code: String, token: String? = null) {
@@ -65,6 +79,7 @@ class VoiceGatewayClient(
 
         pairCode = normalized.takeIf { it.isNotBlank() }
         resumeToken = cleanToken
+        pairedUuid = null
         sessionEstablished = false
 
         openSocket()
@@ -135,6 +150,9 @@ class VoiceGatewayClient(
                         "browser_paired" -> {
                             sessionEstablished = true
                             retryAttempt = 0
+                            pairedUuid = try {
+                                UUID.fromString(msg.optString("uuid"))
+                            } catch (_: Throwable) { null }
 
                             val player = msg.optString(
                                 "player",
@@ -188,35 +206,6 @@ class VoiceGatewayClient(
                             )
                         }
 
-                        "audio_out" -> {
-                            if (
-                                msg.optString("codec") != "pcm_s16le" ||
-                                msg.optInt("sampleRate") != 48000 ||
-                                msg.optInt("channels") != 1
-                            ) return
-
-                            val encoded = msg.optString("pcm")
-
-                            if (
-                                encoded.isBlank() ||
-                                encoded.length > 512 * 1024
-                            ) return
-
-                            val pcm = Base64.decode(
-                                encoded,
-                                Base64.DEFAULT
-                            )
-
-                            if (
-                                pcm.isNotEmpty() &&
-                                pcm.size % 2 == 0
-                            ) {
-                                val gain = msg.optDouble("gain", 1.0)
-
-                                onAudioOut(pcm, gain)
-                            }
-                        }
-
                         "browser_left" -> {
                             sessionEstablished = false
                             status("Minecraft mengakhiri sesi")
@@ -241,6 +230,14 @@ class VoiceGatewayClient(
                 } catch (t: Throwable) {
                     Log.e(TAG, "Invalid Gateway JSON", t)
                 }
+            }
+
+            override fun onMessage(
+                webSocket: WebSocket,
+                bytes: ByteString
+            ) {
+                if (!isCurrent()) return
+                handleBinaryAudio(bytes.toByteArray())
             }
 
             override fun onClosed(
@@ -312,6 +309,7 @@ class VoiceGatewayClient(
 
         manuallyClosed = true
         sessionEstablished = false
+        pairedUuid = null
         connected.set(false)
 
         connectionId++
@@ -366,23 +364,80 @@ class VoiceGatewayClient(
 
     fun sendAudioFrame(pcm: ByteArray): Boolean {
         val ws = socket ?: return false
+        val uuid = pairedUuid ?: return false
 
-        if (!connected.get()) return false
-        if (pcm.size != 1920) return false
+        if (!connected.get() || !sessionEstablished) return false
+        if (pcm.size != FRAME_SAMPLES * 2) return false
         if (ws.queueSize() > MAX_BUFFERED_BYTES) return false
 
-        val payload = JSONObject()
-            .put("type", "audio_in")
-            .put("codec", "pcm_s16le")
-            .put("sampleRate", 48000)
-            .put("channels", 1)
-            .put(
-                "data",
-                Base64.encodeToString(pcm, Base64.NO_WRAP)
-            )
-            .toString()
+        return try {
+            val samples = ShortArray(FRAME_SAMPLES)
+            val input = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in samples.indices) samples[i] = input.short
 
-        return ws.send(payload)
+            val encoded = ByteArray(MAX_OPUS_PACKET)
+            val encodedLength = synchronized(opusLock) {
+                opusEncoder.encode(
+                    samples, 0, FRAME_SAMPLES,
+                    encoded, 0, encoded.size
+                )
+            }
+            if (encodedLength <= 0) return false
+
+            val uuidBytes = ByteBuffer.allocate(16)
+                .putLong(uuid.mostSignificantBits)
+                .putLong(uuid.leastSignificantBits)
+                .array()
+
+            val packet = ByteArray(AUDIO_HEADER_SIZE + encodedLength)
+            System.arraycopy(AUDIO_MAGIC, 0, packet, 0, 4)
+            System.arraycopy(uuidBytes, 0, packet, 4, 16)
+            packet[20] = 0xFF.toByte() // gain = 100%
+            ByteBuffer.wrap(packet, 21, 4)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .putFloat(-1.0f) // Gateway/default distance
+            packet[25] = 0 // no speaker label from browser
+            System.arraycopy(encoded, 0, packet, AUDIO_HEADER_SIZE, encodedLength)
+
+            ws.send(ByteString.of(*packet))
+        } catch (t: Throwable) {
+            Log.e(TAG, "Opus encode/send failed", t)
+            false
+        }
+    }
+
+    private fun handleBinaryAudio(packet: ByteArray) {
+        try {
+            if (packet.size <= AUDIO_HEADER_SIZE || packet.size > 64 * 1024) return
+            if (!packet.copyOfRange(0, 4).contentEquals(AUDIO_MAGIC)) return
+
+            val uuidBytes = packet.copyOfRange(4, 20)
+            val buffer = ByteBuffer.wrap(uuidBytes).order(ByteOrder.BIG_ENDIAN)
+            val packetUuid = UUID(buffer.long, buffer.long)
+            if (packetUuid != pairedUuid) return
+
+            val speakerLength = packet[25].toInt() and 0xFF
+            if (speakerLength > 64) return
+            val opusOffset = AUDIO_HEADER_SIZE + speakerLength
+            if (opusOffset >= packet.size) return
+
+            val gain = (packet[20].toInt() and 0xFF) / 255.0
+            val decoded = ShortArray(FRAME_SAMPLES)
+            val decodedSamples = synchronized(opusLock) {
+                opusDecoder.decode(
+                    packet, opusOffset, packet.size - opusOffset,
+                    decoded, 0, FRAME_SAMPLES, false
+                )
+            }
+            if (decodedSamples <= 0) return
+
+            val pcm = ByteBuffer.allocate(decodedSamples * 2)
+                .order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until decodedSamples) pcm.putShort(decoded[i])
+            onAudioOut(pcm.array(), gain)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Invalid ZVA1/Opus audio packet", t)
+        }
     }
 
     fun sendToggle(type: String, enabled: Boolean) {
@@ -468,6 +523,7 @@ class VoiceGatewayClient(
 
         resumeToken = null
         pairCode = null
+        pairedUuid = null
 
         main {
             onDisconnected()

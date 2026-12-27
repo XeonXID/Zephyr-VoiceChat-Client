@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.app.AlertDialog
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -29,11 +30,14 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import id.zephyrnet.voicechat.R
 import id.zephyrnet.voicechat.VoiceGatewayClient
 import id.zephyrnet.voicechat.VoiceUiState
 import id.zephyrnet.voicechat.audio.AudioDeviceOption
+import id.zephyrnet.voicechat.audio.AudioSettings
+import id.zephyrnet.voicechat.audio.AecMode
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -47,7 +51,8 @@ class VoiceOverlayManager(
     private val onDisconnect: () -> Unit,
     private val onSelectInput: (Int) -> Unit,
     private val onSelectOutput: (Int) -> Unit,
-    private val onTestSpeaker: () -> Unit
+    private val onTestSpeaker: () -> Unit,
+    private val onAudioSettingsChanged: (AudioSettings) -> Unit
 ) {
     private enum class Mode { BUBBLE, QUICK, PANEL }
 
@@ -76,6 +81,16 @@ class VoiceOverlayManager(
     private var mode = Mode.BUBBLE
     private var state = VoiceUiState()
     private var micLevel = 0f
+    private var micSpeaking = false
+    private var audioSettingsGroup: LinearLayout? = null
+    private var micThresholdLabel: TextView? = null
+    private var micThresholdSeek: SeekBar? = null
+    private var micGainLabel: TextView? = null
+    private var micGainSeek: SeekBar? = null
+    private var noiseThresholdLabel: TextView? = null
+    private var noiseThresholdSeek: SeekBar? = null
+    private var noiseGateButton: TextView? = null
+    private var aecModeButton: TextView? = null
     private var animating = false
     private val bubbleSize get() = dp(60)
     private val quickHeight get() = dp(60)
@@ -110,11 +125,12 @@ class VoiceOverlayManager(
     fun hasPermission(): Boolean =
         Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(context)
 
-    fun updateMicLevel(level: Float) {
+    fun updateMicLevel(level: Float, speaking: Boolean) {
         micLevel = level.coerceIn(0f, 1f)
+        micSpeaking = speaking
         bubbleView?.setLevel(
             micLevel,
-            state.connected && !state.muted
+            state.connected && !state.muted && micSpeaking
         )
     }
 
@@ -123,7 +139,7 @@ class VoiceOverlayManager(
 
         bubbleView?.setLevel(
             micLevel,
-            newState.connected && !newState.muted
+            newState.connected && !newState.muted && micSpeaking
         )
 
         quickMicIcon?.let { icon ->
@@ -181,6 +197,7 @@ class VoiceOverlayManager(
         )
 
         testSpeakerBtn?.isEnabled = newState.audioActive
+        updateAudioSettingsViews(newState.audioSettings)
         inputDeviceView?.isEnabled =
             newState.audioActive && newState.inputDevices.isNotEmpty()
         outputDeviceView?.isEnabled =
@@ -292,7 +309,7 @@ class VoiceOverlayManager(
 
     private fun createBubble(): View {
         val bubble = BubbleView(context).apply {
-            setLevel(micLevel, state.connected && !state.muted)
+            setLevel(micLevel, state.connected && !state.muted && micSpeaking)
         }
         bubbleView = bubble
 
@@ -419,7 +436,7 @@ class VoiceOverlayManager(
         }
         quickPill = pill
         val indicator = BubbleView(context).apply {
-            setLevel(micLevel, state.connected && !state.muted)
+            setLevel(micLevel, state.connected && !state.muted && micSpeaking)
         }
         bubbleView = indicator
         pill.addView(
@@ -721,11 +738,137 @@ class VoiceOverlayManager(
         controlsGroup?.addView(leaveBtn)
 
         panelBody?.addView(controlsGroup)
+        panelBody?.addView(createAudioSettingsSection())
 
         scroll.addView(panelBody)
         panel.addView(scroll)
 
         return panel
+    }
+
+    private fun createAudioSettingsSection(): LinearLayout {
+        val section = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(8))
+            background = rounded(CARD, dp(14))
+        }
+        audioSettingsGroup = section
+
+        section.addView(text("AUDIO SETTINGS", 12f, LIME, true))
+        section.addView(text(
+            "Mic threshold: batas minimum suara yang dikirim.",
+            10f, MUTED
+        ).apply { setPadding(0, dp(5), 0, 0) })
+
+        micThresholdLabel = text("", 11f, WHITE, true)
+        section.addView(micThresholdLabel)
+        micThresholdSeek = SeekBar(context).apply {
+            max = 149
+            progress = ((state.audioSettings.micThreshold - 0.001f) / 0.149f * 149f)
+                .toInt().coerceIn(0, 149)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    micThresholdLabel?.text = "Mic threshold: %.3f".format(0.001f + progress / 1000f)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    val value = 0.001f + (seekBar?.progress ?: 24) / 1000f
+                    onAudioSettingsChanged(state.audioSettings.copy(micThreshold = value))
+                }
+            })
+        }
+        section.addView(micThresholdSeek)
+
+        micGainLabel = text("", 11f, WHITE, true)
+        section.addView(micGainLabel)
+        micGainSeek = SeekBar(context).apply {
+            max = 150
+            progress = ((state.audioSettings.micGain - 0.5f) * 100f)
+                .toInt().coerceIn(0, 150)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    micGainLabel?.text = "Mic gain: %.2f×".format(0.5f + progress / 100f)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    val value = 0.5f + (seekBar?.progress ?: 50) / 100f
+                    onAudioSettingsChanged(state.audioSettings.copy(micGain = value))
+                }
+            })
+        }
+        section.addView(micGainSeek)
+
+        val noiseButton = deviceButton("NOISE GATE: ${if (state.audioSettings.noiseGateEnabled) "ON" else "OFF"}") {
+            val settings = state.audioSettings
+            if (!settings.noiseGateEnabled) {
+                AlertDialog.Builder(context)
+                    .setTitle("Enable noise gate?")
+                    .setMessage("Noise gate dapat memotong suara pelan. Sebaiknya gunakan mic external atau headset agar suara tidak terlalu kecil.")
+                    .setNegativeButton("CANCEL", null)
+                    .setPositiveButton("ENABLE") { _, _ ->
+                        onAudioSettingsChanged(state.audioSettings.copy(noiseGateEnabled = true))
+                    }
+                    .show()
+            } else {
+                onAudioSettingsChanged(settings.copy(noiseGateEnabled = false))
+            }
+        }
+        noiseGateButton = noiseButton
+        section.addView(noiseButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+        ).apply { topMargin = dp(6) })
+
+        noiseThresholdLabel = text("", 11f, WHITE, true)
+        section.addView(noiseThresholdLabel)
+        noiseThresholdSeek = SeekBar(context).apply {
+            max = 95
+            progress = ((state.audioSettings.noiseGateThreshold - 0.005f) / 0.001f)
+                .toInt().coerceIn(0, 95)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    noiseThresholdLabel?.text = "Noise threshold: %.3f".format(0.005f + progress / 1000f)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    val value = 0.005f + (seekBar?.progress ?: 10) / 1000f
+                    onAudioSettingsChanged(state.audioSettings.copy(noiseGateThreshold = value))
+                }
+            })
+        }
+        section.addView(noiseThresholdSeek)
+
+        val aecButton = deviceButton("AEC: ${state.audioSettings.aecMode.name}") {
+            if (state.audioSettings.aecMode == AecMode.OFF) {
+                AlertDialog.Builder(context)
+                    .setTitle("Enable echo cancellation?")
+                    .setMessage("AEC dapat mengurangi echo, tetapi dapat membuat suara lebih kecil pada beberapa perangkat. Gunakan headset jika memungkinkan. Perubahan mode memerlukan restart audio.")
+                    .setNegativeButton("CANCEL", null)
+                    .setPositiveButton("ENABLE AUTO") { _, _ ->
+                        onAudioSettingsChanged(state.audioSettings.copy(aecMode = AecMode.AUTO))
+                    }
+                    .show()
+            } else {
+                onAudioSettingsChanged(state.audioSettings.copy(aecMode = AecMode.OFF))
+            }
+        }
+        aecModeButton = aecButton
+        section.addView(aecButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+        ).apply { topMargin = dp(6) })
+
+        updateAudioSettingsViews(state.audioSettings)
+        return section
+    }
+
+    private fun updateAudioSettingsViews(settings: AudioSettings) {
+        micThresholdLabel?.text = "Mic threshold: %.3f".format(settings.micThreshold)
+        micGainLabel?.text = "Mic gain: %.2f×".format(settings.micGain)
+        noiseThresholdLabel?.text = "Noise threshold: %.3f".format(settings.noiseGateThreshold)
+        noiseGateButton?.text = "NOISE GATE: ${if (settings.noiseGateEnabled) "ON" else "OFF"}"
+        aecModeButton?.text = "AEC: ${settings.aecMode.name}"
+        micThresholdSeek?.progress = ((settings.micThreshold - 0.001f) * 1000f).toInt().coerceIn(0, 149)
+        micGainSeek?.progress = ((settings.micGain - 0.5f) * 100f).toInt().coerceIn(0, 150)
+        noiseThresholdSeek?.progress = ((settings.noiseGateThreshold - 0.005f) * 1000f).toInt().coerceIn(0, 95)
     }
 
     private fun toggleButton(
